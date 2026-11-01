@@ -147,9 +147,8 @@
 
     return `
       <section class="notification-listing-card">
-        ${image ? `<img src="${escapeHtml(image)}" alt="" loading="lazy">` : `<div class="notification-image-empty">${escapeHtml((listing.title || "?").slice(0, 1).toUpperCase())}</div>`}
+        ${image ? `<img src="${escapeHtml(image)}" alt="" loading="lazy">` : `<div class="notification-image-empty">${escapeHtml(listingInitial(listing.title))}</div>`}
         <div>
-          <p class="eyebrow">Linked listing</p>
           <h4>${escapeHtml(listing.title || "Untitled listing")}</h4>
           <p class="notification-price">${formatMoney(listing.current_price)}</p>
           <p class="meta">${escapeHtml(listing.seller_name || "Unknown seller")} · ${escapeHtml(displayLocation(listing))} · ${escapeHtml(formatAge(listing))}</p>

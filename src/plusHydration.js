@@ -2,6 +2,7 @@ const CAROUSELL_BASE_URL = "https://www.carousell.sg";
 const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
 const EXCLUDED_IMAGE_PATTERN = /(avatar|profile[-_]?(pic|photo|image)|user[-_]?icon|placeholder|sprite|favicon|\blogo\b|blank\.gif|1x1|loading[-_]?spinner|badge|star-rating|verified-icon)/i;
+import { withBrowserSlot } from "./browserLimiter.js";
 
 let sharedBrowser = null;
 let sharedBrowserPromise = null;
@@ -25,7 +26,7 @@ export async function hydrateCarousellListings(listings, options = {}) {
       if (jitterMs) await delay(Math.round(Math.random() * jitterMs));
       let result;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        result = await hydrateOne(browser, candidates[index]);
+        result = await withBrowserSlot(() => hydrateOne(browser, candidates[index]));
         if (!result?.hydration_error_at || attempt === maxAttempts) break;
         await delay(250 * attempt);
       }

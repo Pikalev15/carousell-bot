@@ -36,6 +36,7 @@ test("falls back when sample size is below minimum", () => {
     categoryMedianAutoTune: { enabled: true, days: 30, minSampleSize: 3 }
   });
 
-  assert.equal(listings[0].market_median, 120);
-  assert.equal(listings[1].market_median, 120);
+  assert.equal(listings[0].market_category_context.median, 120);
+  assert.equal(listings[1].market_category_context.median, 120);
+  assert.equal(listings[0].market_median, undefined);
 });

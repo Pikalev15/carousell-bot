@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { applyScopedDuplicateInfo, duplicateImageIdentity, DUPLICATE_GROUP_LOOKBACK_DAYS } from "../src/duplicateGroups.js";
+import { applyScopedDuplicateInfo, buildScopedDuplicateGroups, duplicateImageIdentity, DUPLICATE_GROUP_LOOKBACK_DAYS } from "../src/duplicateGroups.js";
 
 const baseDate = "2026-07-08T00:00:00.000Z";
 
@@ -90,4 +90,43 @@ test("manual merge override joins otherwise separate listings", () => {
 
   assert.equal(merged[0].duplicate_group_id, merged[1].duplicate_group_id);
   assert.equal(merged[0].duplicate_count, 2);
+});
+
+test("duplicate matching skips unrelated sellers and photos without scanning every title pair", () => {
+  let titleReads = 0;
+  const listings = Array.from({ length: 400 }, (_, index) => ({
+    id: index + 1, carousell_id: `listing-${index}`, seller_id: `seller-${index}`, category: "gpu",
+    get title() { titleReads += 1; return "Nvidia RTX 3070 graphics card"; },
+    listed_at: "2026-01-01T00:00:00Z", image_urls: [`https://example.com/photos/${index}.jpg`]
+  }));
+  const result = buildScopedDuplicateGroups(listings);
+  assert.equal([...result.values()].filter(value => value.duplicate_count > 1).length, 0);
+  assert.ok(titleReads <= listings.length * 2, `${titleReads} title reads for ${listings.length} listings`);
+});
+
+test("candidate indexes preserve cross-category IDs, repeated tokens, and image-only same-seller evidence", () => {
+  const listings = [
+    { id: 1, carousell_id: "same", category: "gpu", title: "A" },
+    { id: 2, carousell_id: "same", category: "phone", title: "B" },
+    { id: 3, seller_id: "repeated", category: "gpu", title: "rtx" },
+    { id: 4, seller_id: "repeated", category: "gpu", title: "rtx rtx" },
+    { id: 5, seller_id: "photo", category: "gpu", title: "alpha", image_urls: ["https://example.com/item.jpg?x=1"] },
+    { id: 6, seller_id: "photo", category: "gpu", title: "beta", image_urls: ["https://example.com/item.jpg?x=2"] }
+  ];
+  const result = buildScopedDuplicateGroups(listings);
+  for (const [a, b] of [[1, 2], [3, 4], [5, 6]]) {
+    assert.equal(result.get(a).duplicate_group_id, result.get(b).duplicate_group_id);
+    assert.equal(result.get(a).duplicate_count, 2);
+  }
+});
+
+test("Carousell interface icons are not product-photo duplicate evidence", () => {
+  const icon = "https://sl3-cdn.karousell.com/components/dm/help@3x.png";
+  assert.equal(duplicateImageIdentity(icon), "");
+  const grouped = applyScopedDuplicateInfo([
+    listing({ id: 1, seller_id: "one", image_urls: [icon] }),
+    listing({ id: 2, seller_id: "two", image_urls: [icon] })
+  ]);
+  assert.equal(grouped[0].duplicate_count, 1);
+  assert.equal(grouped[1].duplicate_count, 1);
 });

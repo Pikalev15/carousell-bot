@@ -4,7 +4,7 @@ export const TELEGRAM_ALERT_DEFAULTS = {
   enabled: true,
   mode: "smart",
   minInstantScore: 75,
-  maxInstantPerHour: 5,
+  maxInstantPerHour: 2,
   recentInstantAlerts: [],
   quietHours: {
     enabled: true,
@@ -17,7 +17,7 @@ export const TELEGRAM_ALERT_DEFAULTS = {
   digest: {
     enabled: true,
     time: "07:45",
-    maxItems: 10,
+    maxItems: 8,
     minScore: 60
   }
 };
@@ -83,13 +83,17 @@ export function evaluateTelegramAlertPolicy(alert = {}, config = {}, at = new Da
 
   if (settings.mode === "digest_only") return { action: "queue", reason: "digest_only", settings };
 
+  const supported = Boolean(alert.buying_eligible || alert.resale_eligible);
+  const lowRisk = alert.risk_level !== "high" && (!Array.isArray(alert.risk_flags) || alert.risk_flags.length === 0);
+  if (!supported || !lowRisk || alert.details_sufficient === false) return { action: "queue", reason: "unsupported_or_risky_recommendation", settings };
+
   const score = alertScore(alert);
   const urgent = settings.quietHours.allowUrgentDeals && score >= settings.quietHours.urgentScoreThreshold;
   if (settings.quietHours.enabled && isQuietHoursActive(settings, at) && !urgent) {
     return { action: "queue", reason: "quiet_hours", settings };
   }
 
-  if (settings.mode === "smart" && alert.type !== "price_drop" && score < settings.minInstantScore) {
+  if (settings.mode === "smart" && score < settings.minInstantScore) {
     return { action: "queue", reason: "below_instant_threshold", settings };
   }
 
@@ -112,6 +116,18 @@ export function isQueuedTelegramAlert(alert = {}) {
   return alert && alert.delivery_status === "queued" && !alert.sent_at && !alert.error;
 }
 
+export function isFreshQueuedListing(listing, at = new Date(), maxAgeDays = 30) {
+  if (!listing || Number(listing.current_price || 0) < 2) return false;
+  const timestamp = new Date(listing.listed_at || listing.scraped_at || 0).getTime();
+  return Number.isFinite(timestamp) && timestamp > 0 && new Date(at).getTime() - timestamp <= maxAgeDays * 86400000;
+}
+
+export function shouldRealertPriceDrop(previousPrice, currentPrice) {
+  const previous = Number(previousPrice || 0);
+  const current = Number(currentPrice || 0);
+  return previous > 0 && current > 0 && previous - current >= 10 && current <= previous * 0.95;
+}
+
 export function selectTelegramDigestAlerts(alerts = [], config = {}) {
   const settings = telegramAlertSettings(config);
   const queued = alerts.filter(isQueuedTelegramAlert).filter(appliesToListingAlert);
@@ -119,8 +135,14 @@ export function selectTelegramDigestAlerts(alerts = [], config = {}) {
     return alertScore(b) - alertScore(a)
       || new Date(b.queued_at || b.created_at || 0).getTime() - new Date(a.queued_at || a.created_at || 0).getTime();
   });
-  const eligible = sorted.filter((alert) => alert.type === "price_drop" || alertScore(alert) >= settings.digest.minScore);
-  const selected = eligible.slice(0, settings.digest.maxItems);
+  const safe = sorted.filter((alert) => alert.details_sufficient !== false && alert.risk_level !== "high" && !(alert.risk_flags || []).length);
+  const supported = safe.filter((alert) => alert.buying_eligible || alert.resale_eligible);
+  const speculative = safe.filter((alert) => !alert.buying_eligible && !alert.resale_eligible);
+  const eligible = [...supported.filter((alert) => alertScore(alert) >= settings.digest.minScore), ...speculative];
+  const selected = [
+    ...eligible.filter((alert) => alert.buying_eligible || alert.resale_eligible).slice(0, settings.digest.maxItems),
+    ...eligible.filter((alert) => !alert.buying_eligible && !alert.resale_eligible).slice(0, 2)
+  ];
   const selectedIds = new Set(selected.map((alert) => String(alert.id || alert.alert_key || `${alert.type}:${alert.listing_id}`)));
   const skipped = queued.filter((alert) => !selectedIds.has(String(alert.id || alert.alert_key || `${alert.type}:${alert.listing_id}`)));
   return { queued, eligible, selected, skipped, settings };
@@ -138,8 +160,12 @@ export function formatTelegramDigestMessage(selected = [], totalQueued = selecte
     const price = alert.price ? `S$${Number(alert.price || 0).toLocaleString()}` : "S$?";
     const location = alert.location ? ` | ${alert.location}` : "";
     const reason = alert.reason || alert.queue_reason || alert.explanation || "Queued during quiet hours";
+    const comps = alert.comparable_range ? `Asking-price estimate S$${Number(alert.asking_price_estimate || 0).toLocaleString()} · range S$${Number(alert.comparable_range.low).toLocaleString()}–S$${Number(alert.comparable_range.high).toLocaleString()} · ${alert.comparable_count || 0} listings / ${alert.independent_seller_count || 0} sellers · ${alert.valuation_confidence || "unknown"} confidence · oldest ${alert.oldest_comparable_days ?? "?"}d` : "No supported comps";
+    const savings = Number.isFinite(Number(alert.value_savings_ratio)) ? `${Math.round(Number(alert.value_savings_ratio) * 100)}% below asking median` : "";
+    const resale = alert.estimated_resale_asking_price != null ? `Estimated resale asking price S$${Number(alert.estimated_resale_asking_price).toLocaleString()} · profit S$${Number(alert.estimated_resale_profit || 0).toLocaleString()} · return ${Math.round(Number(alert.estimated_resale_return || 0) * 100)}%` : "";
+    const risks = Array.isArray(alert.risk_flags) && alert.risk_flags.length ? `Risks: ${alert.risk_flags.join(", ")}` : "";
     const url = alert.listing_url || "";
-    return [`${index + 1}. ${alert.title || "Untitled listing"} — ${price}${score}${location}`, reason, url].filter(Boolean).join("\n");
+    return [`${index + 1}. ${alert.title || "Untitled listing"} — ${price}${score}${location}`, comps, savings, resale, risks, reason, url].filter(Boolean).join("\n");
   }).join("\n\n");
   return `${header}\n\n${body}`.trim().slice(0, 3900);
 }
@@ -298,7 +324,7 @@ export function hasExistingTelegramDelivery(alert = {}, alerts = []) {
 }
 
 function appliesToListingAlert(alert = {}) {
-  return Boolean(alert.listing_id) && ["new_deal", "restock", "price_drop", "deal"].includes(String(alert.type || "deal"));
+  return Boolean(alert.listing_id) && ["new_deal", "restock", "price_drop", "price_target", "deal"].includes(String(alert.type || "deal"));
 }
 
 function alertScore(alert = {}) {

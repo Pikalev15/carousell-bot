@@ -7,7 +7,7 @@ ENV NODE_ENV=production \
     PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 COPY package*.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+RUN npm ci --ignore-scripts && npm run build && npm prune --omit=dev && npm cache clean --force
 
 COPY --chown=pwuser:pwuser . .
 RUN mkdir -p /app/data /app/logs && chown -R pwuser:pwuser /app/data /app/logs

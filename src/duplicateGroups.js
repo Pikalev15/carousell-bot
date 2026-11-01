@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isBadImageUrl } from "./listingDataQuality.js";
 
 export const DUPLICATE_GROUP_LOOKBACK_DAYS = 30;
 export const DUPLICATE_GROUP_LOOKBACK_MS = DUPLICATE_GROUP_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
@@ -19,15 +20,63 @@ export function buildScopedDuplicateGroups(listings = [], options = {}) {
   const ids = new Set(candidates.map((listing) => Number(listing.id)));
   const adjacency = new Map(candidates.map((listing) => [Number(listing.id), new Set()]));
 
-  for (let i = 0; i < candidates.length; i += 1) {
-    for (let j = i + 1; j < candidates.length; j += 1) {
-      const a = candidates[i];
-      const b = candidates[j];
-      if (!sameCarousellId(a, b)) {
-        if (!areDuplicateCandidates(a, b, lookbackMs)) continue;
-        if (!hasDuplicateEvidence(a, b)) continue;
+  // Automatic evidence shares an ID, seller, or photo with two title-token
+  // matches. Index those candidates and normalize/hash each listing once.
+  const records = candidates.map((listing, index) => {
+    const category = normalizeText(listing.category || "general");
+    const seller = normalizeText(listing.seller_id || listing.seller_name || "");
+    const tokens = titleTokens(listing.title);
+    const counts = new Map();
+    for (const token of tokens) counts.set(token, (counts.get(token) || 0) + 1);
+    const images = new Set((listing.original_image_urls || listing.image_urls || []).map(duplicateImageIdentity).filter(Boolean));
+    const carousellId = listing.carousell_id ? String(listing.carousell_id) : "";
+    const keys = [];
+    if (carousellId) keys.push(JSON.stringify(["id", carousellId]));
+    if (seller) keys.push(JSON.stringify(["seller", category, seller]));
+    return { listing, index, category, seller, tokens, counts, images, carousellId, time: getListingTime(listing), keys };
+  });
+  const buckets = new Map();
+  const imageTokens = new Map();
+  const addCandidate = (map, key, index) => {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(index);
+  };
+  for (const record of records) {
+    for (const key of record.keys) addCandidate(buckets, key, record.index);
+    for (const image of record.images) {
+      for (const token of record.counts.keys()) addCandidate(imageTokens, JSON.stringify([record.category, image, token]), record.index);
+    }
+  }
+  const seen = new Uint32Array(records.length);
+  const overlapCounts = new Uint8Array(records.length);
+  let pass = 0;
+  for (const a of records) {
+    const matches = new Set();
+    for (const key of a.keys) {
+      for (const index of buckets.get(key)) if (index > a.index) matches.add(index);
+    }
+    for (const image of a.images) {
+      pass += 1;
+      for (const token of a.counts.keys()) {
+        for (const index of imageTokens.get(JSON.stringify([a.category, image, token]))) {
+          if (index <= a.index || matches.has(index)) continue;
+          if (seen[index] !== pass) { seen[index] = pass; overlapCounts[index] = 0; }
+          overlapCounts[index] = Math.min(MIN_TITLE_TOKEN_OVERLAP, overlapCounts[index] + records[index].counts.get(token));
+          if (overlapCounts[index] >= MIN_TITLE_TOKEN_OVERLAP) matches.add(index);
+        }
       }
-      addEdge(adjacency, Number(a.id), Number(b.id));
+    }
+    for (const index of [...matches].sort((x, y) => x - y)) {
+      const b = records[index];
+      if (!a.carousellId || a.carousellId !== b.carousellId) {
+        if (a.category !== b.category) continue;
+        if (a.time && b.time && Math.abs(a.time - b.time) > lookbackMs) continue;
+        const sameSeller = Boolean(a.seller && a.seller === b.seller);
+        const overlap = b.tokens.filter((token) => a.counts.has(token)).length;
+        if (!sameSeller && overlap < MIN_TITLE_TOKEN_OVERLAP) continue;
+        if (!(sameSeller && overlap >= MIN_TITLE_TOKEN_OVERLAP) && ![...b.images].some((image) => a.images.has(image))) continue;
+      }
+      addEdge(adjacency, Number(a.listing.id), Number(b.listing.id));
     }
   }
 
@@ -68,7 +117,7 @@ export function buildScopedDuplicateGroups(listings = [], options = {}) {
 
 export function duplicateImageIdentity(rawUrl) {
   const text = String(rawUrl || "").trim();
-  if (!text) return "";
+  if (!text || isBadImageUrl(text)) return "";
   try {
     const parsed = new URL(text);
     const path = `${parsed.hostname.toLowerCase()}${decodeURIComponent(parsed.pathname)}`;
@@ -114,40 +163,6 @@ function removeEdge(adjacency, a, b) {
   adjacency.get(b)?.delete(a);
 }
 
-function areDuplicateCandidates(a, b, lookbackMs) {
-  if (!sameCategory(a, b)) return false;
-  if (!withinLookbackWindow(a, b, lookbackMs)) return false;
-  return sameSeller(a, b) || titleTokenOverlap(a, b) >= MIN_TITLE_TOKEN_OVERLAP;
-}
-
-function hasDuplicateEvidence(a, b) {
-  const overlap = titleTokenOverlap(a, b);
-  if (sameSeller(a, b) && overlap >= MIN_TITLE_TOKEN_OVERLAP) return true;
-  if (imageIdentityOverlap(a, b) && (sameSeller(a, b) || overlap >= MIN_TITLE_TOKEN_OVERLAP)) return true;
-  return false;
-}
-
-function sameCarousellId(a, b) {
-  return Boolean(a.carousell_id && b.carousell_id && String(a.carousell_id) === String(b.carousell_id));
-}
-
-function sameCategory(a, b) {
-  return normalizeText(a.category || "general") === normalizeText(b.category || "general");
-}
-
-function sameSeller(a, b) {
-  const aSeller = normalizeText(a.seller_id || a.seller_name || "");
-  const bSeller = normalizeText(b.seller_id || b.seller_name || "");
-  return Boolean(aSeller && bSeller && aSeller === bSeller);
-}
-
-function withinLookbackWindow(a, b, lookbackMs) {
-  const aTime = getListingTime(a);
-  const bTime = getListingTime(b);
-  if (!aTime || !bTime) return true;
-  return Math.abs(aTime - bTime) <= lookbackMs;
-}
-
 function getListingTime(listing) {
   const value = listing.listed_at || listing.scraped_at || listing.updated_at || listing.created_at || "";
   const time = value ? new Date(value).getTime() : 0;
@@ -156,18 +171,6 @@ function getListingTime(listing) {
     return Date.now() - Number(listing.days_listed || 0) * 24 * 60 * 60 * 1000;
   }
   return 0;
-}
-
-function imageIdentityOverlap(a, b) {
-  const aKeys = new Set((a.original_image_urls || a.image_urls || []).map(duplicateImageIdentity).filter(Boolean));
-  if (!aKeys.size) return false;
-  return (b.original_image_urls || b.image_urls || []).some((url) => aKeys.has(duplicateImageIdentity(url)));
-}
-
-function titleTokenOverlap(a, b) {
-  const aTokens = new Set(titleTokens(a.title));
-  if (!aTokens.size) return 0;
-  return titleTokens(b.title).filter((token) => aTokens.has(token)).length;
 }
 
 function titleTokens(title) {

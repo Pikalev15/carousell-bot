@@ -1,5 +1,7 @@
 const state = {
   listings: [],
+  listingOffset: 0,
+  listingTotal: 0,
   deals: [],
   filters: [],
   sellers: [],
@@ -16,6 +18,7 @@ const state = {
   health: {},
   diagnostics: {},
   priceTargets: [],
+  loadErrors: {},
   searchResults: [],
   lastQuery: "",
   searchIntent: "any",
@@ -26,10 +29,13 @@ const state = {
   theme: localStorage.getItem("theme") || "dark",
   density: localStorage.getItem("density") || "comfortable"
 };
+state.viewLoads = new Map();
 
-const API_TIMEOUT_MS = 15000;
+const API_TIMEOUT_MS = 30000;
 const JOB_STATUS_TIMEOUT_MS = 30000;
 const HYDRATION_REFRESH_STEP = 6;
+const titleSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const inflightGets = new Map();
 // Playwright-backed scraping endpoints launch a real browser, navigate, wait for
 // network idle, and hydrate several listing detail pages before responding — this
 // routinely takes well over 15s, so they get a much longer budget than everything else.
@@ -43,7 +49,10 @@ function timeoutForPath(path) {
 
 const api = {
   async get(path) {
-    return request(path);
+    if (inflightGets.has(path)) return inflightGets.get(path);
+    const pending = request(path).finally(() => inflightGets.delete(path));
+    inflightGets.set(path, pending);
+    return pending;
   },
   async post(path, body) {
     return request(path, {
@@ -68,30 +77,36 @@ document.querySelectorAll(".nav-button").forEach((button) => {
   button.addEventListener("click", () => showView(button.dataset.view));
 });
 
+document.getElementById("browse-listings").addEventListener("click", () => {
+  document.querySelector('.nav-button[data-view="listings"]').click();
+  document.querySelector("#listings h2").focus({ preventScroll: true });
+});
+
 document.getElementById("refresh").addEventListener("click", async (event) => {
   const button = event.currentTarget;
   setButtonBusy(button);
   try {
     await load();
-    showToast("Dashboard updated");
+    const partial = Object.keys(state.loadErrors).length > 0;
+    showToast(partial ? "Some dashboard data could not be updated" : "Dashboard updated", partial ? "warn" : "info");
   } catch (error) {
     showToast(`Refresh failed: ${error.message}`, "error");
   } finally {
     resetButtonBusy(button);
   }
 });
-document.getElementById("theme-toggle").addEventListener("click", () => {
+document.querySelectorAll("[data-theme-toggle]").forEach((button) => button.addEventListener("click", () => {
   state.theme = state.theme === "dark" ? "light" : "dark";
   localStorage.setItem("theme", state.theme);
   applyTheme();
-});
+}));
 
-document.getElementById("density-toggle").addEventListener("click", () => {
+document.querySelectorAll("[data-density-toggle]").forEach((button) => button.addEventListener("click", () => {
   state.density = state.density === "compact" ? "comfortable" : "compact";
   localStorage.setItem("density", state.density);
   applyDensity();
   renderAll();
-});
+}));
 document.getElementById("dashboard-search-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   try {
@@ -104,12 +119,32 @@ document.getElementById("dashboard-search-form").addEventListener("submit", asyn
     showToast(`Search failed: ${error.message}`, "error");
   }
 });
-document.getElementById("listing-filter").addEventListener("change", renderListings);
-document.getElementById("listing-min-price").addEventListener("input", renderListings);
-document.getElementById("listing-max-price").addEventListener("input", renderListings);
-document.getElementById("listing-location").addEventListener("input", renderListings);
-document.getElementById("listing-recent-filter").addEventListener("change", renderListings);
-document.getElementById("listing-sort").addEventListener("change", renderListings);
+document.getElementById("load-more-listings").addEventListener("click", async () => {
+  const button = document.getElementById("load-more-listings");
+  button.disabled = true;
+  try {
+    const page = await api.get(listingPageUrl(false));
+    state.listings = mergeListingCollections(state.listings, page.items);
+    state.listingOffset = page.next_offset ?? state.listingTotal;
+    renderListings();
+  } catch (error) { showToast(`Could not load more listings: ${error.message}`, "error"); }
+  finally { button.disabled = false; button.hidden = state.listings.length >= state.listingTotal; }
+});
+document.addEventListener("click", async (event) => {
+  const item = event.target.closest?.("#alerts-list .alert-item");
+  if (!item || document.body.dataset.notificationDetailLoaded === "true") return;
+  if (!state.notificationDetailLoad) {
+    state.notificationDetailLoad = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "/notification-detail.js";
+      script.onload = () => { document.body.dataset.notificationDetailLoaded = "true"; resolve(); };
+      script.onerror = () => reject(new Error("Could not load notification details"));
+      document.head.append(script);
+    });
+  }
+  try { await state.notificationDetailLoad; item.click(); }
+  catch (error) { state.notificationDetailLoad = null; showToast(error.message, "error"); }
+});
 document.getElementById("clear-price-filters").addEventListener("click", () => {
   document.getElementById("listing-min-price").value = "1";
   document.getElementById("listing-max-price").value = "";
@@ -524,34 +559,21 @@ document.addEventListener("click", async (event) => {
 
 async function load() {
   document.body.classList.add("is-loading");
+  const status = document.getElementById("load-status");
+  status.hidden = false;
+  status.textContent = "Loading market data…";
   try {
-    const [listings, deals, filters, sellers, stats, labels, searches, trainingModel, benchmark, alerts, watchlist, activity, scheduler, config, health, diagnostics, priceTargets] = await Promise.all([
-      api.get("/api/listings?include_filtered=true"),
-      api.get("/api/deals"),
-      api.get("/api/filters/blacklist"),
-      api.get("/api/sellers/blacklist"),
-      api.get("/api/filters/stats"),
-      api.get("/api/feedback/labels"),
-      api.get("/api/search/history"),
-      api.get("/api/training/model"),
-      api.get("/api/training/benchmark"),
-      api.get("/api/alerts"),
-      api.get("/api/watchlist"),
-      api.get("/api/activity"),
-      api.get("/api/scheduler"),
-      api.get("/api/config"),
-      api.get("/api/system/health"),
-      api.get("/api/search/diagnostics"),
-      api.get("/api/price-targets")
-    ]);
-    Object.assign(state, { listings, deals, filters, sellers, stats, labels, searches, trainingModel, benchmark, alerts, watchlist, activity, scheduler, config, health, diagnostics, priceTargets });
-    if (state.lastQuery) {
-      state.searchResults = applyPriceFilters(state.listings.filter((listing) => matchesQuery(listing, state.lastQuery)), "search");
-    }
+    state.loadErrors = {};
+    await loadViewData("dashboard");
+    const failures = Object.keys(state.loadErrors);
+    status.hidden = !failures.length;
+    status.textContent = failures.length ? `Could not update: ${failures.join(", ")}. Showing available data; refresh to retry.` : "";
     renderAll();
+    document.getElementById("load-more-listings").hidden = state.listings.length >= state.listingTotal;
   } catch (error) {
-    document.getElementById("search-summary").textContent = `Could not reach the local server: ${error.message}`;
-    showToast(`Server unavailable: ${error.message}`, "error");
+    state.loadErrors.dashboard = error.message;
+    status.hidden = false;
+    status.textContent = `Could not update the dashboard: ${error.message}. Refresh to retry.`;
   } finally {
     document.body.classList.remove("is-loading");
   }
@@ -678,21 +700,92 @@ function mergeListingCollections(existing = [], incoming = []) {
 }
 
 function showView(view) {
-  document.querySelectorAll(".nav-button").forEach((item) => item.classList.toggle("active", item.dataset.view === view));
+  document.querySelectorAll(".nav-button").forEach((item) => {
+    const active = item.dataset.view === view;
+    item.classList.toggle("active", active);
+    if (active) item.setAttribute("aria-current", "page");
+    else item.removeAttribute("aria-current");
+  });
   document.querySelectorAll(".view").forEach((item) => item.classList.toggle("active", item.id === view));
   window.scrollTo({ top: 0, behavior: "auto" });
+  loadViewData(view).catch((error) => showToast(`Could not load ${view}: ${error.message}`, "error"));
+}
+
+const VIEW_REQUESTS = {
+  dashboard: [["deals", "/api/deals"], ["stats", "/api/filters/stats"], ["activity", "/api/activity"],
+    ["scheduler", "/api/scheduler"], ["config", "/api/config"], ["health", "/api/system/health"],
+    ["filters", "/api/filters/blacklist"], ["sellers", "/api/sellers/blacklist"], ["labels", "/api/feedback/labels"], ["alerts", "/api/alerts"]],
+  listings: [["listings", "page"]], watchlist: [["watchlist", "/api/watchlist"]],
+  search: [["searches", "/api/search/history"]], filters: [["filters", "/api/filters/blacklist"]],
+  sellers: [["sellers", "/api/sellers/blacklist"]], training: [["labels", "/api/feedback/labels"], ["trainingModel", "/api/training/model"], ["benchmark", "/api/training/benchmark"]],
+  alerts: [["alerts", "/api/alerts"]], telegram: [["alerts", "/api/alerts"], ["config", "/api/config"]],
+  activity: [["activity", "/api/activity"]], scheduler: [["scheduler", "/api/scheduler"], ["config", "/api/config"]],
+  settings: [["filters", "/api/filters/blacklist"], ["sellers", "/api/sellers/blacklist"], ["labels", "/api/feedback/labels"],
+    ["searches", "/api/search/history"], ["trainingModel", "/api/training/model"], ["benchmark", "/api/training/benchmark"],
+    ["alerts", "/api/alerts"], ["watchlist", "/api/watchlist"], ["scheduler", "/api/scheduler"], ["config", "/api/config"],
+    ["health", "/api/system/health"], ["diagnostics", "/api/search/diagnostics"], ["priceTargets", "/api/price-targets"]],
+  digestEmail: [["config", "/api/config"]], system: [["health", "/api/system/health"]],
+  searchDiagnostics: [["diagnostics", "/api/search/diagnostics"]], priceTargets: [["priceTargets", "/api/price-targets"]]
+};
+
+async function loadViewData(view) {
+  if (state.viewLoads.has(view)) return state.viewLoads.get(view);
+  const requests = VIEW_REQUESTS[view] || [];
+  if (!requests.length) return;
+  const promise = Promise.allSettled(requests.map(([key, path]) => api.get(path === "page" ? listingPageUrl(true) : path)))
+    .then((results) => {
+      results.forEach((result, index) => {
+        const [key] = requests[index];
+        if (result.status !== "fulfilled") { state.loadErrors[key] = result.reason.message; return; }
+        delete state.loadErrors[key];
+        if (key === "listings") {
+          state.listings = result.value.items || [];
+          state.listingOffset = result.value.next_offset ?? result.value.total;
+          state.listingTotal = result.value.total || 0;
+          document.getElementById("load-more-listings").hidden = result.value.next_offset === null;
+        } else state[key] = result.value;
+      });
+      renderAll();
+    }).finally(() => state.viewLoads.delete(view));
+  state.viewLoads.set(view, promise);
+  return promise;
+}
+
+function listingPageUrl(reset) {
+  const params = new URLSearchParams({
+    paginated: "true", lightweight: "true", limit: "100", include_filtered: "true", collapse_duplicates: "true",
+    sort: document.getElementById("listing-sort").value,
+    min_price: document.getElementById("listing-min-price").value,
+    max_price: document.getElementById("listing-max-price").value,
+    location: document.getElementById("listing-location").value.trim(),
+    max_age_hours: document.getElementById("listing-recent-filter").value,
+    listing_filter: document.getElementById("listing-filter").value
+  });
+  if (params.get("min_price") === "1") params.delete("min_price");
+  params.set("offset", reset ? "0" : String(state.listingOffset || 0));
+  return `/api/listings?${params}`;
+}
+
+async function loadListings(reset) {
+  if (reset) { state.listings = []; state.listingOffset = 0; }
+  const page = await api.get(listingPageUrl(reset));
+  state.listings = reset ? page.items : mergeListingCollections(state.listings, page.items);
+  state.listingOffset = page.next_offset ?? page.total;
+  state.listingTotal = page.total || 0;
+  document.getElementById("load-more-listings").hidden = page.next_offset === null;
+  renderListings();
 }
 
 function renderStats() {
   const stats = [
     ["Listings", state.stats.total_listings],
     ["Filtered", state.stats.filtered],
-    ["Bad pricers", state.stats.bad_pricers],
-    ["Spam", state.stats.spam_blocked],
-    ["Rules", state.stats.phrase_rules]
+    ["Pricing flags", state.stats.bad_pricers],
+    ["Spam blocked", state.stats.spam_blocked],
+    ["Filter rules", state.stats.phrase_rules]
   ];
   document.getElementById("stats").innerHTML = stats
-    .map(([label, value]) => `<div class="stat"><span class="meta">${label}</span><strong>${value ?? 0}</strong></div>`)
+    .map(([label, value]) => `<div class="stat"><span class="meta">${label}</span><strong>${Number(value ?? 0).toLocaleString()}</strong></div>`)
     .join("");
 }
 
@@ -708,7 +801,8 @@ function renderDashboardOverview() {
   const clean = priced.filter((listing) => !listing.classification.is_filtered);
   const filtered = state.listings.filter((listing) => listing.classification.is_filtered);
   const topDeals = sortListings(state.deals, "score").slice(0, 5);
-  const newestClean = sortListings(clean, "recent").slice(0, 3);
+  const dealIds = new Set(topDeals.map((listing) => String(listing.id)));
+  const newestClean = sortListings(clean.filter((listing) => !dealIds.has(String(listing.id))), "recent").slice(0, 3);
   const filterRate = state.listings.length ? Math.round((filtered.length / state.listings.length) * 100) : 0;
   const averageScore = clean.length
     ? Math.round(clean.reduce((total, listing) => total + Number(listing.score?.deal_score || 0), 0) / clean.length)
@@ -871,11 +965,15 @@ function renderSellers() {
 
 function renderTraining() {
   const model = state.trainingModel || {};
+  const feedbackCount = Object.values(model.label_counts || {}).reduce((sum, count) => sum + Number(count || 0), 0);
   document.getElementById("training-stats").innerHTML = `
     <div><span class="meta">Examples</span><strong>${model.example_count || 0}</strong></div>
+    <div><span class="meta">Feedback labels</span><strong>${feedbackCount}</strong></div>
     <div><span class="meta">Good</span><strong>${model.positive_count || 0}</strong></div>
     <div><span class="meta">Bad deal</span><strong>${model.bad_deal_count || 0}</strong></div>
-    <div><span class="meta">Updated</span><strong>${model.trained_at ? new Date(model.trained_at).toLocaleTimeString() : "Never"}</strong></div>
+    <div><span class="meta">Latest feedback</span><strong>${model.latest_feedback_at ? formatDateTime(model.latest_feedback_at) : "None"}</strong></div>
+    <div><span class="meta">Preference holdout</span><strong>${escapeHtml(model.held_out_quality?.status || "insufficient_evidence")}</strong><small>${Number(model.held_out_quality?.sample_count || 0)} examples · user preference only</small></div>
+    <div><span class="meta">Preference accuracy</span><strong>${model.held_out_quality?.accuracy == null ? "—" : `${Math.round(model.held_out_quality.accuracy * 100)}%`}</strong><small>Not deal-quality evidence</small></div>
   `;
 }
 
@@ -1059,7 +1157,9 @@ function renderDigestEmail() {
   `;
   const benchmark = state.benchmark || {};
   const metric = (value) => value === null || value === undefined ? "n/a" : `${value}%`;
-  document.getElementById("training-benchmark").innerHTML = `
+  document.getElementById("training-benchmark").innerHTML = state.loadErrors.benchmark
+    ? `<p class="meta">Training benchmark unavailable. Refresh to retry.</p>`
+    : `
     <div><span class="meta">Precision</span><strong>${metric(benchmark.precision)}</strong></div>
     <div><span class="meta">Recall</span><strong>${metric(benchmark.recall)}</strong></div>
     <div><span class="meta">Accuracy</span><strong>${metric(benchmark.accuracy)}</strong></div>
@@ -1088,15 +1188,21 @@ function activityRow(item) {
   `;
 }
 
+function listingInitial(title) {
+  const [initial] = titleSegmenter.segment(String(title || "").trim());
+  return initial?.segment.toUpperCase() || "?";
+}
+
 function card(listing) {
   const classification = listing.classification;
   const label = state.labels.find((item) => item.listing_id === listing.id);
   const dealScore = Number(listing.score?.deal_score || 0);
   const visualUrl = listingImage(listing);
   const fallbackUrl = originalListingImage(listing);
+  const initial = escapeHtml(listingInitial(listing.title));
   const visual = visualUrl
-    ? `<div class="listing-visual" data-image-initial="${escapeHtml(String(listing.title || "?").trim().slice(0, 1).toUpperCase() || "?")}"><img src="${escapeHtml(visualUrl)}" data-fallback-src="${escapeHtml(fallbackUrl)}" alt="" loading="lazy"></div>`
-    : `<div class="listing-visual empty"><span>${escapeHtml(String(listing.title || "?").trim().slice(0, 1).toUpperCase() || "?")}</span></div>`;
+    ? `<div class="listing-visual" data-image-initial="${initial}"><img src="${escapeHtml(visualUrl)}" data-fallback-src="${escapeHtml(fallbackUrl)}" alt="" loading="lazy"></div>`
+    : `<div class="listing-visual empty"><span>${initial}</span></div>`;
   const badge = classification.is_filtered
     ? `<span class="badge bad">${classification.post_type}</span>`
     : `<span class="badge good">Score ${dealScore}</span>`;
@@ -1118,6 +1224,7 @@ function card(listing) {
   const reputation = sellerBadge(listing.seller_reputation);
   const sparkline = priceSparkline(listing.price_history);
   const market = marketBadge(listing.market_insight);
+  const evidence = marketEvidenceMarkup(listing.market_insight);
   const duplicate = Number(listing.duplicate_count || 1) > 1 ? `<span class="badge info">${Number(listing.duplicate_count) - 1} similar</span>` : "";
   const matchBadge = listing.search_relevance ? `<span class="badge match">Match ${Number(listing.search_relevance.score || 0)}</span>` : "";
   const explanation = scoreExplanation(listing);
@@ -1147,6 +1254,7 @@ function card(listing) {
           </div>
           ${score}
         </div>
+        ${evidence}
         ${priceNote}
         ${matchExplanation}
         ${explanation}
@@ -1185,9 +1293,10 @@ function openDetails(listing) {
       <p><strong>Price</strong><span>${formatMoney(listing.current_price)}</span></p>
       <p><strong>Seller</strong><span>${sellerMarkup(listing)} (${listing.seller_rating} stars)</span></p>
       <p><strong>Location</strong><span>${displayLocation(listing)}</span></p>
-      <p><strong>Condition</strong><span>${escapeHtml(listing.condition)}</span></p>
+      <p><strong>Condition</strong><span>${escapeHtml(listing.condition || "Not listed")}</span></p>
       <p><strong>Classification</strong><span>${escapeHtml(listing.classification.post_type)}</span></p>
       <p><strong>Market</strong><span>${marketInsightText(listing.market_insight)}</span></p>
+      <p><strong>Valuation evidence</strong><span>${marketEvidenceText(listing.market_insight)}</span></p>
       <p><strong>Why this score?</strong><span>${escapeHtml(listing.score?.explanation?.summary || "No score explanation available.")}</span></p>
       <p class="description-row"><strong>Description</strong><span>${escapeHtml(listing.description || "No description captured yet. Search this listing again to refresh details.")}</span></p>
     </div>
@@ -1314,6 +1423,24 @@ function marketInsightText(insight = {}) {
   if (!insight || insight.rating === "unknown") return "Not enough local comps yet";
   const delta = insight.price_delta_percent === null || insight.price_delta_percent === undefined ? "" : ` / ${insight.price_delta_percent}% vs median`;
   return `${insight.rating.replaceAll("_", " ")} / median ${formatMoney(insight.median_price)} / ${insight.sample_size} comps${delta}`;
+}
+
+function marketEvidenceText(insight = {}) {
+  if (!insight || !insight.comparable_range) {
+    const risks = (insight?.risk_flags || []).length ? ` Risks: ${insight.risk_flags.join(", ")}.` : "";
+    return `No compatible local asking-price evidence.${risks}`;
+  }
+  const age = insight.oldest_comparable_days == null ? "age unknown" : `oldest ${insight.oldest_comparable_days} days`;
+  const risks = (insight.risk_flags || []).length ? ` Risks: ${insight.risk_flags.join(", ")}.` : " No valuation risk flags.";
+  const resale = insight.resale || {};
+  const economics = resale.estimated_profit == null ? "Resale estimate unavailable." :
+    `Estimated resale asking price ${formatMoney(resale.estimated_asking_price)}; estimated profit ${formatMoney(resale.estimated_profit)}; return ${Math.round(Number(resale.return_on_total_cost || 0) * 100)}%.`;
+  return `Asking-price estimate ${formatMoney(insight.asking_price_estimate)}; range ${formatMoney(insight.comparable_range.low)}–${formatMoney(insight.comparable_range.high)}; ${insight.comparable_count} listings, ${insight.independent_seller_count} independent sellers; ${insight.confidence} confidence, ${age}.${risks} ${economics}`;
+}
+
+function marketEvidenceMarkup(insight = {}) {
+  if (!insight?.comparable_range && !(insight?.risk_flags || []).length) return "";
+  return `<p class="meta valuation-evidence">${escapeHtml(marketEvidenceText(insight))} Estimates use asking prices, not confirmed sale prices.</p>`;
 }
 
 function scoreExplanation(listing) {
@@ -1446,18 +1573,20 @@ function sortListings(listings, mode) {
 
 function applyTheme() {
   document.documentElement.dataset.theme = state.theme;
-  const toggle = document.getElementById("theme-toggle");
   const light = state.theme === "light";
-  toggle.textContent = light ? "Dark mode" : "Light mode";
-  toggle.setAttribute("aria-pressed", String(light));
+  document.querySelectorAll("[data-theme-toggle]").forEach((toggle) => {
+    toggle.textContent = light ? "Dark mode" : "Light mode";
+    toggle.setAttribute("aria-pressed", String(light));
+  });
 }
 
 function applyDensity() {
   const compact = state.density === "compact";
   document.body.classList.toggle("compact-density", compact);
-  const toggle = document.getElementById("density-toggle");
-  toggle.textContent = compact ? "Comfortable" : "Compact";
-  toggle.setAttribute("aria-pressed", String(compact));
+  document.querySelectorAll("[data-density-toggle]").forEach((toggle) => {
+    toggle.textContent = compact ? "Comfortable" : "Compact";
+    toggle.setAttribute("aria-pressed", String(compact));
+  });
 }
 
 function setButtonBusy(button) {
@@ -1519,7 +1648,8 @@ function formatAge(listing) {
   const hours = getListingAgeHours(listing);
   if (hours < 1) return `${Math.max(0, Math.round(hours * 60))} min`;
   if (hours < 24) return `${Math.round(hours)} hr`;
-  return `${Math.round(hours / 24)} days`;
+  const days = Math.round(hours / 24);
+  return `${days} ${days === 1 ? "day" : "days"}`;
 }
 
 function getListingAgeHours(listing) {

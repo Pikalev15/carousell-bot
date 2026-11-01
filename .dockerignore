@@ -5,6 +5,18 @@ node_modules
 logs
 *.log
 .env
+.env.*
+.stversions
+.stfolder
+.stignore
+.claude-flow
+.swarm
+*.sqlite*
+*.db*
+*.rvf*
+CACHED
+*.pem
+*.key
 
 data/*
 !data/config.example.json
@@ -15,3 +27,4 @@ data/*
 README-DATA-QUALITY.md
 docs
 test
+scripts/ui-stress

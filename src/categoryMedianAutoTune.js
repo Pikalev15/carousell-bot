@@ -35,26 +35,14 @@ export function applyRollingCategoryMedians(listings = [], config = {}, scoreDea
     const tuned = Number(medians[category] || fallback || 0);
     const sampleSize = Number(samples[category] || 0);
     const price = Number(listing.current_price || 0);
-    const marketInsight = tuned > 0 && price > 0
-      ? {
-          ...(listing.market_insight || {}),
-          median_price: tuned,
-          sample_size: sampleSize,
-          price_delta_percent: Math.round(((price - tuned) / tuned) * 100),
-          rating: price <= tuned * 0.8 ? "great" : price >= tuned * 1.35 ? "overpriced" : "fair"
-        }
-      : listing.market_insight;
-    const next = { ...listing, market_median: tuned || listing.market_median, market_insight: marketInsight };
-    if (typeof scoreDeal === "function" && !next.classification?.is_filtered) {
-      const score = scoreDeal(next, config);
-      next.score = {
-        ...score,
-        training_preference: next.training?.preference_score ?? score.preference_score,
-        market_adjustment: listing.score?.market_adjustment || 0,
-        explanation: listing.score?.explanation || score.explanation
-      };
-    }
-    return next;
+    return {
+      ...listing,
+      market_category_context: tuned > 0 && price > 0 ? {
+        median: tuned,
+        sample_size: sampleSize,
+        price_delta_percent: Math.round(((price - tuned) / tuned) * 100)
+      } : null
+    };
   });
 }
 

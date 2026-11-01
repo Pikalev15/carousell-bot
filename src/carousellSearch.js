@@ -1,6 +1,7 @@
 import { parseMoney } from "./currency.js";
 import { normalizeScrapeResult, SCRAPE_STATUSES } from "./scrapeResult.js";
 import { buildPageSnapshot, classifyScrapeStatus, parserLabel, validateSearchPage } from "./scrapePageDiagnostics.js";
+import { withBrowserSlot } from "./browserLimiter.js";
 
 const CAROUSELL_BASE_URL = "https://www.carousell.sg";
 const USER_AGENT =
@@ -12,7 +13,7 @@ export async function searchCarousell(query, options = {}) {
   const startedMs = Date.now();
   const limit = options.limit === "all" ? Infinity : Number(options.limit || 24);
   const searchUrl = `${CAROUSELL_BASE_URL}/search/${encodeURIComponent(query)}?addRecent=true&canChangeKeyword=true&includeSuggestions=true&searchId=${Date.now()}`;
-  const pageData = await fetchWithBrowser(searchUrl, { ...options, limit, query, startedAt });
+  const pageData = await withBrowserSlot(() => fetchWithBrowser(searchUrl, { ...options, limit, query, startedAt }));
   const found = new Map();
 
   for (const listing of pageData.domListings || []) {
@@ -90,7 +91,7 @@ export async function hydrateCarousellListings(listings, options = {}) {
         const index = cursor;
         cursor += 1;
         if (jitterMs) await delay(Math.round(Math.random() * jitterMs));
-        hydrated[index] = await hydrateStoredListingDetail(browser, candidates[index]);
+        hydrated[index] = await withBrowserSlot(() => hydrateStoredListingDetail(browser, candidates[index]));
       }
     }
 
@@ -107,14 +108,15 @@ export async function refreshCarousellListingDetails(listing) {
 
   const { page, browser } = await newBrowserPage();
   try {
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20000 });
-    await page.waitForLoadState("networkidle", { timeout: 6000 }).catch(() => {});
-    await expandDetailSections(page);
-    const details = await readDetailPage(page);
-    const seller = extractSellerFromDetails(details, listing.seller_name);
-    const description = extractDescription(details.bodyText, details.metaDescription, listing.title);
-    const location = extractLocation(details.bodyText, details.jsonLd, description, details.locationLinks);
-    return {
+    return await withBrowserSlot(async () => {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20000 });
+      await page.waitForLoadState("networkidle", { timeout: 6000 }).catch(() => {});
+      await expandDetailSections(page);
+      const details = await readDetailPage(page);
+      const seller = extractSellerFromDetails(details, listing.seller_name);
+      const description = extractDescription(details.bodyText, details.metaDescription, listing.title);
+      const location = extractLocation(details.bodyText, details.jsonLd, description, details.locationLinks);
+      return {
       description,
       seller_name: seller.name || listing.seller_name,
       seller_id: seller.id || listing.seller_id,
@@ -123,8 +125,9 @@ export async function refreshCarousellListingDetails(listing) {
       current_price: listing.display_price || listing.current_price,
       price_source: "card",
       image_urls: mergeImageUrls(details.imageUrls, listing.image_urls),
-      scraped_at: new Date().toISOString()
-    };
+        scraped_at: new Date().toISOString()
+      };
+    });
   } finally {
     await browser.close();
   }
@@ -137,7 +140,6 @@ async function fetchWithBrowser(url, options = {}) {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 }).catch((error) => {
       navigationError = error;
     });
-    await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
     await page.waitForSelector('a[href*="/p/"], script#__NEXT_DATA__', { timeout: 10000 }).catch(() => {});
     const html = await page.content().catch(() => "");
     const snapshot = await readSearchPageSnapshot(page, html, url);

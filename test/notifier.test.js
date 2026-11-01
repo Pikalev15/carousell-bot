@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { alertInlineKeyboard, formatAlertMessage, parseTelegramCallbackData, parseTelegramCommand, TELEGRAM_COMMANDS } from "../src/notifier.js";
+import { alertInlineKeyboard, formatAlertMessage, parseTelegramCallbackData, parseTelegramCommand, TELEGRAM_COMMANDS, sendTelegramMessage } from "../src/notifier.js";
 import { isCacheableImageUrl, proxiedImageUrl } from "../src/imageCache.js";
 
 test("parses telegram slash commands", () => {
@@ -73,4 +73,20 @@ test("filters image cache proxy URLs to listing photos", () => {
   assert.equal(isCacheableImageUrl("https://media.karousell.com/media/photos/profiles/user.jpg"), false);
   assert.equal(isCacheableImageUrl("javascript:alert(1)"), false);
   assert.equal(proxiedImageUrl("https://media.karousell.com/media/photos/products/test.jpg").startsWith("/api/images?url="), true);
+});
+
+test("retries Telegram rate limits using retry_after without exposing credentials", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    return calls === 1
+      ? new Response(JSON.stringify({ ok: false, parameters: { retry_after: 0 } }), { status: 429 })
+      : new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  try {
+    const result = await sendTelegramMessage("test", { telegram: { enabled: true, botToken: "fake-test-token", chatId: "123" } });
+    assert.equal(result.ok, true);
+    assert.equal(calls, 2);
+  } finally { globalThis.fetch = originalFetch; }
 });

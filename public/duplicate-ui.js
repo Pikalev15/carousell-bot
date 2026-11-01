@@ -6,6 +6,7 @@ let listingRenderLimit = LISTING_RENDER_BATCH;
 let searchRenderLimit = LISTING_RENDER_BATCH;
 const deferredViewRenders = new Set();
 const renderTimers = new Map();
+let listingQueryTimer = null;
 
 function collapseDuplicateGroups(listings) {
   const groups = new Map();
@@ -69,8 +70,7 @@ function renderBaseCard(listing) {
   if (!originalCardRenderer) return "";
   const hydrated = hasHydratedImage(listing);
   const safeListing = hydrated ? listing : stripPreHydrationImages(listing);
-  const html = originalCardRenderer(safeListing);
-  return hydrated ? html : removeEmptyVisual(html);
+  return originalCardRenderer(safeListing);
 }
 
 function hasHydratedImage(listing) {
@@ -85,10 +85,6 @@ function stripPreHydrationImages(listing) {
     primary_image: "",
     thumbnail_url: ""
   };
-}
-
-function removeEmptyVisual(html) {
-  return String(html || "").replace(/\s*<div class="listing-visual empty">[\s\S]*?<\/div>\s*/, "\n");
 }
 
 function viewIsActive(view) {
@@ -184,7 +180,12 @@ function installFilterRenderGuards() {
     if (!element) continue;
     element.addEventListener(eventName, (event) => {
       event.stopImmediatePropagation();
-      if (view === "listings") listingRenderLimit = LISTING_RENDER_BATCH;
+      if (view === "listings") {
+        listingRenderLimit = LISTING_RENDER_BATCH;
+        clearTimeout(listingQueryTimer);
+        listingQueryTimer = setTimeout(() => globalThis.loadListings?.(true).catch((error) => globalThis.showToast?.(`Could not update listings: ${error.message}`, "error")), eventName === "input" ? FILTER_RENDER_DEBOUNCE_MS : 0);
+        return;
+      }
       if (view === "search") searchRenderLimit = LISTING_RENDER_BATCH;
       scheduleViewRender(view, eventName === "input" ? FILTER_RENDER_DEBOUNCE_MS : 0);
     }, true);
@@ -259,7 +260,7 @@ async function openDetails(listing) {
       <p><strong>Price</strong><span>${formatMoney(listing.current_price)}</span></p>
       <p><strong>Seller</strong><span>${sellerMarkup(listing)} (${listing.seller_rating} stars)</span></p>
       <p><strong>Location</strong><span>${displayLocation(listing)}</span></p>
-      <p><strong>Condition</strong><span>${escapeHtml(listing.condition)}</span></p>
+      <p><strong>Condition</strong><span>${escapeHtml(listing.condition || "Not listed")}</span></p>
       <p><strong>Classification</strong><span>${escapeHtml(listing.classification?.post_type || "")}</span></p>
       <p><strong>Market</strong><span>${marketInsightText(listing.market_insight)}</span></p>
       <p><strong>Seller history</strong><span>${reputation ? `${reputation.total_listings} listings, ${Math.round(Number(reputation.relist_ratio || 0) * 100)}% relist-linked` : "Not enough seller history"}</span></p>

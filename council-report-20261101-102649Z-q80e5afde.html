@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLM Council — Is Carousell Bot sellable and worth promoting?</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      font-size: 15px;
+      line-height: 1.6;
+      color: #1a1a1a;
+      background: #f5f5f0;
+      padding: 2rem 1rem;
+    }
+
+    .container { max-width: 800px; margin: 0 auto; }
+
+    /* Header */
+    .header {
+      background: #fff;
+      border: 1px solid #e0e0d8;
+      border-radius: 8px;
+      padding: 1.5rem 2rem;
+      margin-bottom: 1.5rem;
+    }
+    .header h1 { font-size: 1.25rem; font-weight: 600; color: #2d5a88; margin-bottom: 0.25rem; }
+    .header .meta { font-size: 0.8rem; color: #888; display: flex; gap: 1rem; flex-wrap: wrap; align-items: center; }
+    .badge {
+      background: #e8f0fb;
+      color: #2d5a88;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: 0.75rem;
+      font-weight: 500;
+    }
+    .badge.codex { background: #e8f4ea; color: #2a7a3a; }
+    .badge.mode-quick { background: #fff3e0; color: #b36a00; }
+    .badge.mode-deep { background: #f3e5f5; color: #6a1b9a; }
+
+    /* Confidence header */
+    .confidence-block {
+      border-radius: 6px;
+      padding: 0.75rem 1rem;
+      margin-bottom: 1.5rem;
+      font-size: 0.875rem;
+      border-left: 4px solid;
+    }
+    .confidence-high { background: #f0faf0; border-color: #4caf50; }
+    .confidence-medium { background: #fff8e1; border-color: #ff9800; }
+    .confidence-low { background: #fff5f5; border-color: #f44336; color: #c62828; }
+    .confidence-block strong { display: block; margin-bottom: 0.25rem; }
+
+    /* Section cards */
+    .card {
+      background: #fff;
+      border: 1px solid #e0e0d8;
+      border-radius: 8px;
+      margin-bottom: 1.25rem;
+      overflow: hidden;
+    }
+    .card-title {
+      padding: 0.875rem 1.5rem;
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: #666;
+      border-bottom: 1px solid #e0e0d8;
+      background: #fafaf8;
+    }
+    .card-body { padding: 1.25rem 1.5rem; }
+
+    /* Question */
+    .question-text {
+      background: #f8f8f5;
+      border-left: 3px solid #2d5a88;
+      padding: 0.875rem 1rem;
+      border-radius: 0 4px 4px 0;
+      font-size: 0.95rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Bias flags */
+    .bias-flags {
+      margin-top: 0.875rem;
+      padding: 0.75rem 1rem;
+      background: #fffde7;
+      border: 1px solid #f9e200;
+      border-radius: 6px;
+      font-size: 0.8rem;
+    }
+    .bias-flags strong { display: block; margin-bottom: 0.25rem; color: #856900; }
+
+    /* Verdict */
+    .verdict h2 {
+      font-size: 1rem;
+      font-weight: 600;
+      margin: 1.25rem 0 0.5rem;
+      color: #2d5a88;
+      padding-top: 1rem;
+      border-top: 1px solid #e8e8e0;
+    }
+    .verdict h2:first-child { border-top: none; margin-top: 0; padding-top: 0; }
+    .verdict p { margin-bottom: 0.75rem; }
+    .verdict ul { padding-left: 1.5rem; margin-bottom: 0.75rem; }
+    .verdict li { margin-bottom: 0.4rem; }
+    .verdict strong { font-weight: 600; }
+
+    /* Dissent ledger */
+    .dissent-ledger {
+      margin-top: 1.25rem;
+      padding: 1rem;
+      background: #fff5f5;
+      border: 1px solid #ffcdd2;
+      border-radius: 6px;
+    }
+    .dissent-ledger strong { display: block; margin-bottom: 0.5rem; color: #b71c1c; font-size: 0.85rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .dissent-ledger ul { padding-left: 1.25rem; font-size: 0.9rem; }
+    .dissent-ledger li { margin-bottom: 0.4rem; }
+
+    /* Agreement grid */
+    .grid-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    .grid-table th {
+      padding: 0.4rem 0.75rem;
+      text-align: center;
+      background: #f0f4fa;
+      color: #2d5a88;
+      font-weight: 600;
+      border: 1px solid #dde4f0;
+    }
+    .grid-table th:first-child { text-align: left; min-width: 160px; }
+    .grid-table td {
+      padding: 0.4rem 0.75rem;
+      border: 1px solid #e8e8e0;
+      text-align: center;
+    }
+    .grid-table td:first-child { text-align: left; font-size: 0.8rem; color: #333; }
+    .dot { color: #2d5a88; font-size: 1.1rem; }
+
+    /* RICE table */
+    .rice-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; }
+    .rice-table th { padding: 0.4rem 0.75rem; background: #f0f4fa; color: #2d5a88; font-weight: 600; border: 1px solid #dde4f0; text-align: left; }
+    .rice-table td { padding: 0.4rem 0.75rem; border: 1px solid #e8e8e0; vertical-align: top; }
+    .rice-score { font-weight: 700; color: #2d5a88; }
+    .status-draft { color: #f57c00; font-weight: 600; font-size: 0.75rem; }
+
+    /* Decision science matrix */
+    .ds-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+    .ds-table th { padding: 0.4rem 0.6rem; background: #f0f4fa; color: #2d5a88; font-weight: 600; border: 1px solid #dde4f0; }
+    .ds-table td { padding: 0.4rem 0.6rem; border: 1px solid #e8e8e0; vertical-align: top; }
+    .dominant { background: #f0faf0; }
+    .dominated { background: #f8f8f8; color: #999; }
+
+    /* Advisor details */
+    details { margin-bottom: 0.5rem; }
+    details summary {
+      cursor: pointer;
+      padding: 0.6rem 1rem;
+      border-radius: 4px;
+      font-size: 0.85rem;
+      font-weight: 500;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    details summary::-webkit-details-marker { display: none; }
+    details summary::before { content: "▶"; font-size: 0.7rem; transition: transform 0.15s; }
+    details[open] summary::before { transform: rotate(90deg); }
+    details .detail-body {
+      padding: 0.875rem 1rem 0.875rem 1.5rem;
+      font-size: 0.875rem;
+      border-left: 3px solid #e0e0d8;
+      margin-left: 0.5rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Advisor color coding */
+    .advisor-red-team summary { border-left: 3px solid #e53935; background: #fff5f5; }
+    .advisor-red-team .detail-body { border-left-color: #e53935; }
+    .advisor-first-principles summary { border-left: 3px solid #1e88e5; background: #f0f4fb; }
+    .advisor-first-principles .detail-body { border-left-color: #1e88e5; }
+    .advisor-expansionist summary { border-left: 3px solid #43a047; background: #f0faf0; }
+    .advisor-expansionist .detail-body { border-left-color: #43a047; }
+    .advisor-outsider summary { border-left: 3px solid #fb8c00; background: #fff8f0; }
+    .advisor-outsider .detail-body { border-left-color: #fb8c00; }
+    .advisor-executor summary { border-left: 3px solid #8e24aa; background: #f8f0fb; }
+    .advisor-executor .detail-body { border-left-color: #8e24aa; }
+
+    /* Confidence inline badges */
+    .conf-high { color: #2e7d32; font-weight: 600; }
+    .conf-medium { color: #e65100; font-weight: 600; }
+    .conf-low { color: #c62828; font-weight: 600; }
+
+    /* Debate section */
+    .debate-callout {
+      background: #f9f9f9;
+      border: 1px solid #ddd;
+      border-radius: 6px;
+      padding: 1rem;
+      font-size: 0.875rem;
+    }
+    .debate-side { margin-bottom: 0.875rem; }
+    .debate-side strong { display: block; margin-bottom: 0.25rem; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    .prosecutor strong { color: #b71c1c; }
+    .defender strong { color: #1b5e20; }
+
+    /* Footer */
+    footer {
+      margin-top: 2rem;
+      padding-top: 1rem;
+      border-top: 1px solid #e0e0d8;
+      font-size: 0.75rem;
+      color: #aaa;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+
+  <!-- Header -->
+  <div class="header">
+    <h1>LLM Council</h1>
+    <div class="meta">
+      <span>2026-11-01T10:27:16Z</span>
+      <span class="badge mode-standard">Standard</span>
+      
+    </div>
+  </div>
+
+  <!-- Confidence block -->
+  <div class="confidence-block confidence-medium"><p>Council confidence: medium  (2/5 advisors high, 3/5 medium, 0/5 low)</p>
+<p>Dominant assumption: First revenue requires a specific buyer outcome that can be delivered through a permitted, dependable data path.</p>
+<p>Breakers: Multiple target buyers pay and repeat for a defined workflow; written permission or an authorized data partner supports reliable operation.</p></div>
+
+  <!-- Question -->
+  <div class="card">
+    <div class="card-title">Question</div>
+    <div class="card-body">
+      <div class="question-text">DECISION: Is the current Carousell Bot project sellable, and is it worth promoting to sell?
+CONTEXT: User asks for council assessment, not implementation or outreach. Project /home/pehNAS/AI/Projects/carousell-bot. README calls it a personal local/LAN/NAS tool for one trusted household, explicitly not hosted SaaS. Current package starts src/server.js; README runtime references are stale. Node/Playwright Chromium scraper, dashboard, watches, Telegram/email alerts, duplicate grouping, SQLite/JSON state, price history, manual feedback, comparable asking-price valuation. Valuation needs 5 compatible asking listings from 3 sellers, rejects sparse/ambiguous evidence; resale estimate is asking median times 0.9 minus costs, not confirmed sale/profit evidence. Local npm test on 2026-11-01: 180/180 pass. This does not establish live scraper reliability, customer usefulness, security or conversion. Working tree has many pre-existing edits, left untouched. Workspace scan: no CLAUDE.md or memory/ files found; assessment instead uses README, source/valuation.js, docs/valuation-rollout.md plus scoped source and package inspection. No observed customers, revenue, retention, realized profit, demand interviews or permission evidence; absence in inspected sources is not proof none exists.
+MARKET EVIDENCE checked 2026-11-01: official https://college.carousell.com/carousell-plus/ advertises S$4.99/month or S$49.99/year including saved searches; do not assume exact alert latency or limits. Free source alternative https://github.com/theboi/carousell-monitoring advertises Singapore query monitoring, relevance/price scoring and Telegram batching every 6 hours, claims not independently tested. Current https://support.carousell.com/hc/en-us/articles/115011881808-Terms-of-Service section 2 prohibits automated access/acquisition/copying/monitoring via bots or scrapers and encouraging these acts. Describe as platform contractual/dependency risk, not a conclusion about criminal illegality. Self-hosting does not resolve it; any operating pilot needs a permitted data path or permission, not circumvention. No customer outreach authorized.
+STAKES: User wants first revenue; about 20 project hours/week after Nov 3 exam and S$100/month building/launch budget per confirmed Brain startup. Opportunity cost matters; do not invent other project rankings.
+OPTIONS: broad promotion of current product; narrow niche discovery then conditional paid pilot; hosted SaaS build; sell source as an asset; pause commercialization and retain personal/portfolio value. Distinguish user subscription from selling entire source project. Any prices, timeboxes or thresholds you propose are experiments, not proven market valuations.
+PRIOR: No related council found.
+BIAS AUDIT: Clean — no significant distortions detected.
+</div>
+      
+    </div>
+  </div>
+
+  <!-- Verdict -->
+  <div class="card">
+    <div class="card-title">Council Verdict</div>
+    <div class="card-body verdict">
+      <h2>Where the council agrees</h2>
+<ul>
+<li>The current project is a capable personal tool, but there is no evidence in the inspected materials of customers, revenue, retention, verified savings, or live reliability; 180 passing tests establish programmed behavior only. (Red Team, First Principles, Expansionist, Outsider, Executor)</li>
+<li>Broadly promoting the current Carousell scraper or building hosted SaaS now is premature: the Terms of Service prohibit automated monitoring, and hosting would add reliability, security, and support work. (Red Team, First Principles, Expansionist, Outsider, Executor)</li>
+<li>A deal-analysis or alerting offer needs differentiation and a buyer outcome beyond feature count: Carousell Plus offers saved searches and a free community monitor advertises alerts, while the bot’s valuation uses asking prices rather than proven sale prices or profit. (Red Team, First Principles, Expansionist, Outsider, Executor)</li>
+<li>Subscription sales and selling the source code are different propositions. A code transfer is conceivable, but there is no observed buyer or established value; the README documents no open-source license, and ownership, dependencies, and transfer terms still need review. (First Principles, Expansionist, Outsider, Executor; Red Team treats code sale as a fallback)</li>
+<li>Keep the project’s personal and portfolio value while running only a small, evidence-seeking commercial test. (Red Team, First Principles, Expansionist, Outsider, Executor)</li>
+</ul>
+<h2>Where the council clashes</h2>
+<p>The real disagreement is about the first test. Red Team and First Principles lean toward identifying a niche and establishing a permitted data path before a paid pilot; Outsider recommends staged qualification gates. Expansionist argues for testing marketplace-neutral analysis first with mock or buyer-provided data, and the debate’s Defender concedes that this can test value without scraping. Expansionist is more persuasive for early learning: permission need not block interviews or a mock demonstration, but user-supplied data is only an assumption until its source and use are checked. Any live pilot must use inputs the buyer is permitted to provide; do not automate Carousell access.</p>
+<h2>Blind spots</h2>
+<p>The peer reviews correctly identified that “small discovery” and “several buyers” are not stop/go rules. Expansionist’s import-first path also remains a hypothesis: buyers may lack enough usable listings or authority to share them. The valuation requires five compatible listings from three sellers, so test whether the workflow can produce useful decisions on actual permitted inputs. A source sale needs its own diligence on ownership, third-party dependencies, setup burden, and transfer rights; a public repository does not itself place owned code in the public domain. No market price can be inferred from this review.</p>
+<h2>Recommendation</h2>
+<p>The current project is not evidenced as a sellable subscription product, and broad promotion is not worth doing now. Selling the code as an asset is possible in principle, but there is no buyer evidence and transferability has not been established. Spend at most six hours and S$0 on discovery preparation and, once outreach is authorized, five qualified buyer conversations; continue only if at least two commit to a paid pilot at a price they specify for a workflow using permitted inputs, otherwise pause commercialization and retain its personal or portfolio value.</p>
+<h2>One thing to do first</h2>
+<p>Within 48 hours, prepare a short mock-data demonstration of the analysis workflow and five questions that test buyer pain, data provenance, and willingness to pay, without contacting prospects.</p><h2>Evidence checked 1 November 2026</h2><ul><li><a href="https://college.carousell.com/carousell-plus/">Carousell Plus official pricing and benefits</a></li><li><a href="https://support.carousell.com/hc/en-us/articles/115011881808-Terms-of-Service">Current Carousell terms, section 2</a></li><li><a href="https://github.com/theboi/carousell-monitoring">Free Carousell monitoring alternative (claims untested)</a></li></ul><p>180/180 local tests passed. No live scrape, customer interviews, paid conversion, independent security audit or realized savings were verified. Prices and decision thresholds proposed by advisors are hypotheses.</p>
+      <div class="dissent-ledger"><strong>Dissent Ledger</strong><h2>Dissent Ledger</h2>
+<ul>
+<li>DISSENT PRESERVED: One buyer who pays and books a repeat use can justify a bounded pilot; that is a learning signal, not proof of scalability — Dissent’s chairman sets this threshold because the advisors left first-revenue criteria undefined, while Consensus requires two buyers to commit.</li>
+<li>DISSENT PRESERVED: No evidence shows that any niche values analysis more than alerts — Dissent’s blind-spot synthesis makes the first test’s purpose explicit: establish that analysis has independent value, not just generic buyer interest. No individual advisor is credited with this observation in the verdict.</li>
+</ul>
+<p>NOTE: Chairman-Dissent recommends going to a pilot only if one buyer pays an agreed fee and books a repeat use, after an 8-hour/two-week discovery round; Chairman-Consensus requires two buyers to commit to a paid pilot after up to six hours of preparation and five qualified conversations. The user should read both full verdicts.</p></div>
+    </div>
+  </div>
+
+  <!-- Agreement grid -->
+  
+
+  <!-- RICE table -->
+  
+
+  <!-- Decision science matrix -->
+  
+
+  <!-- Debate (collapsible, only if ran) -->
+  <div class="card"><div class="card-title">Debate Round</div><div class="card-body"><details><summary>Prosecutor</summary><div class="detail-body"><p>The consensus makes permitted automated data access a prerequisite for learning whether buyers will pay. That lets Carousell’s terms veto a workflow that could be tested with buyer supplied listings or exports, without scraping. It even names import first as an option, then sidelines it as unvalidated instead of treating it as the cheapest way to test the core value: cost adjusted valuation, price history, duplicate grouping and feedback.</p>
+<p>The ignored signal is that much of the product’s decision support is separable from its scraper. If Lev follows the recommendation literally, he could spend scarce time seeking permission and interviewing users about a hypothetical compliant product, while never testing whether buyers will pay for the existing analysis workflow with manual inputs. A false negative would kill a viable decision tool because its current ingestion method is prohibited.</p>
+<p>The single confirming evidence: one buyer pays for and repeats a pilot using buyer supplied listing data, with no bot access.</p></div></details><details><summary>Defender</summary><div class="detail-body"><p>1. CONCEDE: The scraper is separable from the analysis. A manual, buyer-supplied-data pilot could test whether valuation, price history and duplicate grouping help buyers without bot access. Treating permitted scraping as a prerequisite to learning would be too restrictive.</p>
+<p>2. REBUT: This changes the first experiment, not the case against broad promotion or SaaS. The inspected materials show no observed buyers, revenue, repeat use or demand interviews. The valuation requires five compatible asking listings from three sellers and estimates resale value from asking prices; it is not evidence of realized profit. A paid pilot using buyer data is the narrow conditional pilot the consensus supports, not evidence for scaling.</p>
+<p>3. COUNTER-EVIDENCE: The README describes a local tool for one trusted household, not a hosted product. Carousell Plus offers saved searches for S$4.99/month, while a free community monitor advertises alerts, so alerting alone faces substitutes. The 180 passing tests establish test-suite results, not live reliability or customer value.</p>
+<p>4. REMAINING RISK: Buyer-supplied data may be sparse or fail to support useful decisions, and one repeat buyer would not establish broader demand. Track usable-data rates, paid repeat use and decisions informed; keep bot access off during this test.</p></div></details></div></div>
+
+  <!-- Advisor responses (collapsed by default) -->
+  <div class="card">
+    <div class="card-title">Advisor Responses</div>
+    <div class="card-body">
+      <details><summary>Red Team — high</summary><div class="detail-body"><p>1. THE FAILURE MODE — Broad promotion produces clicks and a few curious downloads, but nobody trusts the deal scores enough to pay. A buyer installs it, sees that scraping is prohibited by current Carousell terms, then worries the tool may break with a site change or put their account at risk. If you instead host it, you inherit browser reliability, customer support, account isolation, security, billing and data-handling work that this single-household local app was not built to carry. A technically polished release and passing tests will not rescue a value proposition that depends on unauthorized data access and estimates based on asking prices.</p>
+<p>2. THE ROOT CAUSE — Treating a working personal utility as proof of a commercially sustainable, permitted product. Feature completeness answers whether the app runs; it does not establish that customers can safely rely on it or that its output makes them money.</p>
+<p>3. THE MISSED SIGNAL — The strongest warning is the platform’s current terms expressly prohibiting scraper/bot access and monitoring. The competitive signal matters too: Carousell already sells a Plus subscription that includes saved searches, and a public free project advertises Carousell-to-Telegram alerts. No paid users, retention, realized savings, or permission evidence surfaced in the project review.</p>
+<p>4. THE ALTERNATIVE — Do not broadly promote the scraper or sink time into SaaS. First talk to a narrow group of active Singapore buyers about the expensive, repetitive decisions they struggle with, and ask what they would pay for a compliant tool. In parallel, seek permission or identify an authorized data source. Only offer a small paid pilot after both a real buying signal and a permitted data path exist. If those conditions fail, keep the project as a portfolio asset or test selling the code as an asset with modest expectations.</p>
+<p>=== CONFIDENCE ===</p>
+<p>confidence: high</p>
+<p>assumptions: Current terms apply to intended use; commercial users need durable and permitted access; no contrary customer or revenue evidence exists outside the inspected project.</p>
+<p>what_would_change_my_mind: Written platform permission or a reliable authorized data source; several target users paying for a narrowly defined outcome; repeated evidence that the product generates value users can verify.</p>
+<p>unknowns: User’s own live operating history, customer conversations, target niche and whether platform permission can be obtained.</p></div></details><details><summary>First Principles — medium</summary><div class="detail-body"><p>REFRAMING A: Discard the assumption that a working product is already a business. Buyers pay for a recurring outcome they trust, not feature count or passing tests. With no observed users, retention, willingness to pay, or verified profit outcomes—and a data source whose terms prohibit automated monitoring—the project is technically substantial but commercially unproven. Validate one buyer segment’s pain and a permitted data path before promoting or building a hosted service.</p>
+<p>REFRAMING B: Discard the assumption that “sellable” means a subscription product. Source code could be transferred as an asset, but a buyer would value it by what they can lawfully operate, maintain, and reuse. The current Carousell scraping dependency weakens that value; tests and NAS packaging help, while no sales evidence or clear license/transfer case is established. An asset sale is conceivable, but there is no basis to estimate a price.</p>
+<p>REFRAMING C: Discard the assumption that the choice is between promotion and abandonment. The project may already earn portfolio value and serve its creator. Preserve that value while doing a small discovery test; pause commercialization if prospects require prohibited scraping or will not pay for a compliant alternative. That limits opportunity cost without requiring a full SaaS build.</p>
+<p>STRONGEST: A — it answers the user’s revenue goal with the key gate: verify a specific paying need that can be served through an authorized, dependable data source. The product is plausibly sellable as code, but evidence does not support broad promotion, and building SaaS first would multiply costs before resolving its core dependency.</p>
+<p>RUNNER-UP: C — it recognizes a useful middle path and values the existing work even if no business emerges. It catches the personal/portfolio return that a revenue-only test misses, but does not define what a buyer might acquire.</p>
+<p>=== CONFIDENCE ===</p>
+<p>confidence: medium</p>
+<p>assumptions: The user prioritizes first revenue; inspected workspace evidence is representative; the cited current terms apply to the intended use.</p>
+<p>what_would_change_my_mind: Several target users commit to pay for a sharply defined workflow; Carousell provides written permission or a stable authorized data interface; a buyer makes a concrete source/IP offer.</p>
+<p>unknowns: User interviews, scraper reliability over time, legal ownership/license and transferable rights, willingness to pay, and whether another compliant data source works.</p></div></details><details><summary>Expansionist — medium</summary><div class="detail-body"><p>OPTION X: Partner with a refurbisher or marketplace data provider that can supply listings under permission — upside: H / effort delta: H. One credible partner could resolve the central data-access barrier and reveal a real buyer, but partnership and integration work are substantial.</p>
+<p>OPTION Y: Sell deployment and customization to self-hosting marketplace resellers — upside: M / effort delta: M. A one-time setup fee may fit the current LAN/NAS design better than SaaS, but support and the same scraping restriction limit scale.</p>
+<p>OPTION Z: Test an import-first, marketplace-neutral deal-analysis tool using user-provided or otherwise authorized listing data — upside: M / effort delta: M. It could reuse the scoring, duplicate handling, and dashboard while removing dependence on scraping Carousell; importing useful data and finding a differentiated buyer remain real work.</p>
+<p>DOMINANT: Z — because it preserves the strongest reusable product work while testing whether deal analysis itself is valuable, without making prohibited automated access the commercial foundation. Keep this as a small prototype or mock-data demonstration until buyers and a permitted source are confirmed.</p>
+<p>WHY IT DOMINATES THE USER&#x27;S OPTIONS: Broad promotion would market an acquisition method the platform terms prohibit; hosted SaaS adds security and support burden to an app built for a trusted household. A source-code sale may find a buyer, but the buyer inherits that dependency. Niche discovery is still the right next step, but frame interviews around a data-source-independent outcome—finding mispriced inventory—and ask what inputs buyers can lawfully provide. If nobody will pay for that outcome, stop before the refactor. If demand is specifically for Carousell automation, seek written permission or an authorized source before piloting. These are directions to validate, not proven valuations.</p>
+<p>=== CONFIDENCE ===</p>
+<p>confidence: medium</p>
+<p>assumptions: Some deal-analysis logic transfers without scraping; prospective buyers can supply or access data through an authorized path.</p>
+<p>what_would_change_my_mind: Written permission or partner data makes the existing Carousell workflow viable; alternatively, interviews show nobody values the analysis apart from automated alerts.</p>
+<p>unknowns: Who the strongest buyer segment is, what data they can provide, and whether they will pay for analysis or setup.</p></div></details><details><summary>Outsider — high</summary><div class="detail-body"><p>FIELD: I’m reading this as a medical-device quality engineer: before a tool reaches users, verify the intended use, safety constraints, performance evidence, and who accepts responsibility when it fails.</p>
+<p>NAIVE READ: Someone has built a capable prototype and asks whether to advertise it or sell it. The test suite says its programmed behaviors pass; it says nothing about whether buyers rely on it, whether the estimates improve decisions, or whether it can keep operating against its data source.</p>
+<p>BUBBLE SPOTS: “Sellable” blends two products with different evidence: recurring access to a service and transfer of source code. “Deal detection” can sound like verified savings even though this valuation uses current asking prices, not completed sales. “Self-hosted” describes where it runs; it does not answer whether automated access is permitted. Promotion is being considered before the product’s core operating dependency and intended buyer are established.</p>
+<p>CROSS-DOMAIN INSIGHT: Use staged qualification gates. First define one buyer and a measurable outcome; test that outcome with a small set of real users. Separately establish a permitted, dependable data path. Only then offer a limited paid pilot with clear limits and observe renewal or repeat use. If either gate fails, broad promotion is premature. A source-code sale is a separate asset transaction: inventory ownership, license, setup burden, and support obligations, then seek actual buyer interest before assigning it a value. Passing software tests is necessary evidence of workmanship, not product acceptance.</p>
+<p>=== CONFIDENCE ===</p>
+<p>confidence: high</p>
+<p>assumptions: The inspected workspace fairly represents the current product; no customer validation or written platform permission exists beyond the supplied evidence.</p>
+<p>what_would_change_my_mind: Evidence of repeat customers, measured buyer outcomes, and a permitted data source.</p>
+<p>unknowns: Actual usage and support history, target niche, legal ownership and license, and any interested acquirer.</p></div></details><details><summary>Executor — medium</summary><div class="detail-body"><p><strong>OODA STAGE:</strong> Orient/Decide. You have enough product and market information to choose the next experiment; you do not yet have enough evidence for a sales forecast.</p>
+<p><strong>RICE (illustrative only):</strong> Reach counts qualified buyer conversations or prospects in an initial small test, not a market-size estimate. Impact uses 1–3; confidence reflects how well this project’s evidence supports the outcome. Scores are relative planning aids.</p>
+<div style="overflow-x:auto"><table class="rice-table"><tr><th>Option</th><th>Reach</th><th>Impact</th><th>Confidence</th><th>Effort</th><th>Score</th></tr><tr><td>Broad promotion of current product</td><td>10</td><td>2</td><td>10%</td><td>2 weeks</td><td>1.0</td></tr><tr><td>Niche discovery, then conditional paid pilot</td><td>5</td><td>3</td><td>35%</td><td>1 week</td><td>5.3</td></tr><tr><td>Build hosted SaaS</td><td>10</td><td>3</td><td>10%</td><td>8 weeks</td><td>0.4</td></tr><tr><td>Sell source as an asset</td><td>3</td><td>2</td><td>10%</td><td>2 weeks</td><td>0.3</td></tr><tr><td>Pause commercialization; retain portfolio value</td><td>0 revenue prospects</td><td>1</td><td>90%</td><td>0.1 weeks</td><td>0</td></tr></table></div>
+<p>The narrow discovery test ranks highest because it can test willingness to pay before substantial build or promotion effort. Its score is still speculative. A pilot also depends on a permitted, dependable data source: the current Carousell terms prohibit scraper and bot access, while the project’s core workflow depends on scraping. A hosted version would add support, security, and reliability work before that issue is resolved.</p>
+<p><strong>DATA COMPLETENESS CHECK</strong></p>
+<ul>
+<li>Qualified users’ willingness to pay for a specific workflow: <strong>unknown</strong>.</li>
+<li>Permission or a dependable authorized data source: <strong>unknown</strong>.</li>
+<li>Live reliability and outcomes, including whether deal estimates help users save or earn money: <strong>unknown</strong>.</li>
+</ul>
+<p><strong>STATUS: DRAFT — BLOCKED ON</strong> those three inputs for a confident go-to-market decision.</p>
+<p>=== CONFIDENCE ===</p>
+<p>confidence: medium</p>
+<p>assumptions: The initial test is small; RICE inputs are illustrative, not forecasts; the inspected workspace reflects the evidence currently available.</p>
+<p>what_would_change_my_mind: Several target users commit to a paid pilot; the data-access path is authorized; real usage demonstrates reliable, valuable outcomes.</p>
+<p>unknowns: The three inputs in the data-completeness check.</p></div></details>
+    </div>
+  </div>
+
+  <!-- Peer reviews (collapsed) -->
+  <div class="card">
+    <div class="card-title">Peer Reviews</div>
+    <div class="card-body">
+      <details><summary>Reviewer 1</summary><div class="detail-body"><p>1. <strong>STRONGEST: B.</strong> It separates recurring service sales from a source-code asset sale, then gives useful gates for the former: identify a buyer and measurable outcome, secure a permitted and dependable data path, and only then run a paid pilot and check for repeat use. It also correctly treats passing tests as workmanship evidence, not proof customers will accept the product.</p>
+<p>2. <strong>EXPLOITABLE WEAKNESS:</strong> B offers no concrete low-cost test or pass/fail threshold. “A small set” of users and a “limited paid pilot” leave the decision maker guessing what evidence justifies spending more time; its medical-device lens may also impose more process than this small first-revenue experiment needs.</p>
+<p>3. <strong>COLLECTIVE MISS:</strong> None turns discovery into a decision rule sized to the stated 20 hours/week and S$100/month constraints. A’s RICE scores are explicitly illustrative, while “several” users and a “small group” elsewhere do not say what level of commitment is enough to proceed.</p>
+<p>4. CONSENSUS STRENGTH: 5. All advise against broad promotion or SaaS investment before validating a buyer and a permitted data path. The council would have been more useful if asked to propose competing experiments with explicit pass/fail criteria; the recommendations largely converge.</p></div></details><details><summary>Reviewer 2</summary><div class="detail-body"><p>1. <strong>Strongest: E.</strong> It separates subscription access from selling the code, which changes what “sellable” means. It also preserves portfolio and personal value while setting a clear commercial gate: validate a paying need and an authorized data path before promotion or SaaS investment.</p>
+<p>2. <strong>Most exploitable weakness in E:</strong> “Several target users” and a “sharply defined workflow” are not decision thresholds. An opponent could ask how many prospects, what price commitment, and by when would justify continuing.</p>
+<p>3. <strong>Collective miss:</strong> None turns the advice into a concrete first-revenue experiment with a target, price ask, timebox, and pass/fail threshold that fits the user’s stated time and budget. A’s illustrative RICE table is not such a threshold.</p>
+<p>4. The advisors converge strongly on delaying broad promotion and hosted SaaS until demand and permitted data access are established, while differing on the path to test. A forced comparison of the Carousell-specific pilot and C’s import-first alternative, with measurable decision thresholds, would make the council more useful.</p>
+<p>CONSENSUS STRENGTH: 4</p></div></details><details><summary>Reviewer 3</summary><div class="detail-body"><p>1. <strong>Strongest: B.</strong> It separates subscription service from source-code transfer, calls out that asking-price estimates are not verified savings, and gives usable gates: define a buyer and outcome, secure a permitted data path, then run a bounded paid pilot. That helps avoid mistaking passing tests for market acceptance.</p>
+<p>2. <strong>Most exploitable weakness:</strong> B leaves the target buyer and differentiation unspecified. Carousell Plus already includes saved searches, and a free alert tool exists; an opponent could say B&#x27;s discovery process does not yet identify why anyone would choose this product. C&#x27;s import-first angle is a more concrete hypothesis to test.</p>
+<p>3. <strong>Collective miss:</strong> None turns the recommendation into a decision rule tied to the user&#x27;s 20 hours per week and S$100 monthly budget: what minimum evidence (such as paid commitments) justifies the next spend, and how much time/money to cap the test at. “Small discovery” is still underspecified for a first-revenue goal.</p>
+<p>4. CONSENSUS STRENGTH: 4 — all reject broad promotion or SaaS now and favor narrow validation plus an authorized data path. The proposals differ meaningfully, especially C&#x27;s import-first product direction, so they are not near-identical.</p></div></details><details><summary>Reviewer 4</summary><div class="detail-body"><p>1. <strong>Strongest: E.</strong> It directly answers both meanings of “sellable”: subscription service versus source-code asset. It also connects the recommendation to the first-revenue goal, flags the scraping dependency as a constraint on either path, and preserves portfolio value if commercialization fails.</p>
+<p>2. <strong>Exploitable weakness:</strong> E recommends validating a paying need and authorized data path, but gives no concrete experiment, timebox, or threshold for deciding whether that evidence is strong enough. An opponent could call it directionally sound but not yet decision-ready.</p>
+<p>3. <strong>Collective miss:</strong> No response turns “small/narrow discovery” into a measurable test with a defined prospect count, willingness-to-pay signal, and stop/go threshold, despite the user&#x27;s limited time and launch budget.</p>
+<p>4. CONSENSUS STRENGTH: 4</p>
+<p>The recommendations strongly converge against broad promotion or SaaS now, while C offers a distinct import-first route. The council would be more useful with a sharper comparison of first-revenue prospects for a compliant pilot versus a source-code sale.</p></div></details><details><summary>Reviewer 5</summary><div class="detail-body"><p>1. <strong>STRONGEST: C.</strong> C adds a concrete path beyond generic customer discovery: test an import-first, marketplace-neutral analysis tool with user-provided or authorized data. That probes whether the valuable outcome is deal analysis while avoiding making prohibited scraping the commercial foundation, and it explicitly says to validate before refactoring.</p>
+<p>2. <strong>EXPLOITABLE WEAKNESS:</strong> C assumes user-provided listing data is a viable permitted path. Buyers may still be restricted from collecting or sharing that data, so the alternative needs its own terms and workflow check before it can support a pilot.</p>
+<p>3. <strong>COLLECTIVE MISS:</strong> No response sets a bounded experiment with a falsifiable threshold, such as a timebox and how many target buyers must commit to a specific paid pilot before further work. “Several” or “small discovery” leaves the stop/go decision subjective.</p>
+<p>4. CONSENSUS STRENGTH: 5. The council nearly agrees: don’t broadly promote or build SaaS yet; first establish demand and permitted data access. It would be more useful with an assigned dissenting case—such as whether to prioritize a source-code asset sale over a compliant niche product—rather than five versions of the same gate.</p></div></details>
+    </div>
+  </div>
+
+  <footer>LLM Council &middot; Standard &middot; SHA 80e5afde &middot; <a href="/home/pehNAS/AI/Projects/carousell-bot/council-transcript-20261101-102649Z-q80e5afde.md">Full transcript</a><p>MODE: Standard (auto-selected — default). Five advisor lenses, five anonymized peer reviews, conditional debate and dual chairmen. Run with real Codex research workers, not five distinct model providers; agreement is not independent market validation. Calls batched to respect the user maximum of two workers. Research workers inherited coordinator settings; no coding workers were used. Runtime prompts/state remain in /tmp and journal is local under ~/.claude/skills/claude-council/journal rather than synchronized Brain. Skill shell scripts required CRLF normalization in memory. No outreach, deployment or live scrape was performed. Pre-existing working tree changes left intact. Existing sources and tests reviewed; no security audit claimed.
+During peer review the user replaced AGENTS.md: Ponytail applies to coding only, so its general assessment closing lines were disabled for the remainder of this noncoding task.</p></footer>
+
+</div>
+</body>
+</html>

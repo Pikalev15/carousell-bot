@@ -1,14 +1,23 @@
 import { nextRuntimeId } from "./runtimeIds.js";
 import { addActivity, createAlert, getAlerts, readJson, writeJson } from "./store.js";
+import { buildValuationIndex } from "./valuation.js";
+import { applyScopedDuplicateInfo } from "./duplicateGroups.js";
+import { getDuplicateOverrides, isListingSnoozed } from "./batchFeatures.js";
+import { classifyListing } from "./filterEngine.js";
+import { scoreListingRisk } from "./services/riskScorer.js";
+import { analyzeListingRelevance } from "./relevanceClassifier.js";
+import { applyTrainingOverrides, predictPreference } from "./trainingModel.js";
 import {
   alertIdentity,
   evaluateTelegramAlertPolicy,
   formatTelegramDigestMessage,
+  isFreshQueuedListing,
   mergeTelegramAlertSettings,
   nextTelegramDigestDate,
   normalizeMode,
   normalizeTime,
   selectTelegramDigestAlerts,
+  shouldRealertPriceDrop,
   telegramAlertSettings,
   telegramSettingsKeyboard,
   telegramSettingsSummary,
@@ -19,6 +28,7 @@ const TELEGRAM_API = "https://api.telegram.org";
 const DIGEST_RESCHEDULE_MS = 5 * 60 * 1000;
 let digestTimer = null;
 let digestSchedulerStarted = false;
+let deliveryQueue = Promise.resolve();
 
 export const TELEGRAM_COMMANDS = [
   { command: "search", description: "Search Carousell: /search gpu" },
@@ -49,16 +59,20 @@ export async function sendTelegramMessage(message, config = null, options = {}) 
   const replyMarkup = options.replyMarkup || options.reply_markup;
   if (replyMarkup) body.reply_markup = replyMarkup;
 
-  const response = await fetch(`${TELEGRAM_API}/bot${token}/sendMessage`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body)
-  });
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(payload.description || `Telegram sendMessage failed (${response.status})`);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const response = await fetch(`${TELEGRAM_API}/bot${token}/sendMessage`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (response.ok) return { ok: true, payload };
+    const retryAfter = Number(payload.parameters?.retry_after || response.headers.get("retry-after") || 0);
+    const retryable = response.status === 429 || response.status >= 500;
+    if (!retryable || attempt === 2) throw new Error(payload.description || `Telegram sendMessage failed (${response.status})`);
+    await new Promise((resolve) => setTimeout(resolve, retryAfter > 0 ? Math.min(30000, retryAfter * 1000) : 500 * (attempt + 1)));
   }
-  return { ok: true, payload };
+  return { ok: false, reason: "Telegram delivery retries exhausted" };
 }
 
 export async function startTelegramCommandPolling(handleCommand, options = {}) {
@@ -157,8 +171,15 @@ export function parseTelegramCallbackData(data) {
   return { action, listingId: Number(listingId) };
 }
 
-export async function notifyAlert(input) {
+export function notifyAlert(input) {
+  return serializeDelivery(() => notifyAlertNow(input));
+}
+
+async function notifyAlertNow(input) {
   const alert = input;
+  if (alert.listing_id && isListingSnoozed(alert.listing_id)) {
+    return { alert, result: { ok: true, skipped: true, reason: "listing_snoozed" } };
+  }
   const config = await readJson("config");
   const now = new Date();
   const existing = findExistingTelegramDelivery(alert);
@@ -196,6 +217,8 @@ export async function notifyAlert(input) {
     return { alert: saved, result: { ok: true, queued: true, reason: policy.reason } };
   }
 
+  const deliveryId = alert.id || nextRuntimeId();
+  const pending = createAlert({ ...alert, id: deliveryId, delivery_status: "sending", delivery_started_at: now.toISOString(), sent_at: null, error: null });
   const result = await sendTelegramMessage(formatAlertMessage(alert), config, { replyMarkup: alertInlineKeyboard(alert) }).catch((error) => ({
     ok: false,
     error: error.message
@@ -206,7 +229,8 @@ export async function notifyAlert(input) {
   }
   const next = createAlert({
     ...alert,
-    id: alert.id || nextRuntimeId(),
+    id: deliveryId,
+    ...pending,
     delivery_status: result.ok ? "sent_instant" : "failed",
     sent_at: result.ok ? now.toISOString() : null,
     error: result.ok ? null : result.error || result.reason || "Telegram notification failed"
@@ -414,14 +438,19 @@ export async function handleTelegramSettingsCallback(callback, context = {}) {
   return commitTelegramSettingsChange(config, next, context, answer, change);
 }
 
-export async function sendQueuedTelegramDigest({ manual = false } = {}) {
+export function sendQueuedTelegramDigest(options = {}) {
+  return serializeDelivery(() => sendQueuedTelegramDigestNow(options));
+}
+
+async function sendQueuedTelegramDigestNow({ manual = false } = {}) {
   const config = await readJson("config");
   const settings = telegramAlertSettings(config);
   if (!manual && !settings.digest.enabled) {
     return { ok: true, skipped: true, reason: "Telegram digest is disabled" };
   }
 
-  const selection = selectTelegramDigestAlerts(getAlerts({ limit: 1000 }), config);
+  const queue = await revalidateQueuedTelegramAlerts(getAlerts({ limit: 1000 }));
+  const selection = selectTelegramDigestAlerts(queue, config);
   const now = new Date().toISOString();
   if (!selection.selected.length) {
     for (const alert of selection.skipped) {
@@ -437,9 +466,13 @@ export async function sendQueuedTelegramDigest({ manual = false } = {}) {
   }
 
   const message = formatTelegramDigestMessage(selection.selected, selection.queued.length, config);
+  for (const alert of selection.selected) createAlert({ ...alert, delivery_status: "sending", delivery_started_at: now, sent_at: null, error: null });
   const result = await sendTelegramMessage(message, config).catch((error) => ({ ok: false, error: error.message }));
   await recordTelegramStatus(result);
-  if (!result.ok) return { ok: false, error: result.error || result.reason || "Digest send failed", queued: selection.queued.length, sent: 0 };
+  if (!result.ok) {
+    for (const alert of selection.selected) createAlert({ ...alert, delivery_status: "failed", delivery_failed_at: now, error: result.error || result.reason || "Digest send failed" });
+    return { ok: false, error: result.error || result.reason || "Digest send failed", queued: selection.queued.length, sent: 0 };
+  }
 
   for (const alert of selection.selected) {
     createAlert({ ...alert, delivery_status: "sent_digest", sent_at: now, digest_sent_at: now, error: null });
@@ -449,6 +482,74 @@ export async function sendQueuedTelegramDigest({ manual = false } = {}) {
   }
   addActivity({ type: "telegram_digest", title: "Telegram digest sent", detail: `${selection.selected.length}/${selection.queued.length} queued listings sent`, timestamp: now });
   return { ok: true, sent: selection.selected.length, queued: selection.queued.length, skipped: selection.skipped.length };
+}
+
+export async function revalidateQueuedTelegramAlerts(alerts) {
+  const [rawListings, config, filters, sellers, trainingModel, labels] = await Promise.all([
+    readJson("listings"), readJson("config"), readJson("filters"), readJson("sellers"), readJson("trainingModel"), readJson("labels")
+  ]);
+  const listings = applyScopedDuplicateInfo(rawListings, { overrides: getDuplicateOverrides() });
+  const listingById = new Map(listings.map((listing) => [Number(listing.id), listing]));
+  const labelsByListing = new Map(labels.map((label) => [Number(label.listing_id), label]));
+  const valuationConfig = config.valuation || {};
+  const valuations = buildValuationIndex(listings, {
+    resaleCosts: valuationConfig.resaleCosts ?? 10, minProfit: valuationConfig.minProfit ?? 30,
+    minReturn: valuationConfig.minReturn ?? 0.15, priceFeedback: trainingModel.price_feedback || {}
+  });
+  const valid = [];
+  for (const alert of alerts) {
+    if (alert.delivery_status !== "queued" || !alert.listing_id) { valid.push(alert); continue; }
+    // Keep the stored queue entry available for revalidation after snooze expiry.
+    if (isListingSnoozed(alert.listing_id)) continue;
+    const listing = listingById.get(Number(alert.listing_id));
+    if (!isFreshQueuedListing(listing)) {
+      createAlert({ ...alert, delivery_status: "digest_skipped", digest_skipped_at: new Date().toISOString(), skip_reason: "stale_or_unavailable" });
+      continue;
+    }
+    const value = valuations.forListing(listing);
+    const relevance = analyzeListingRelevance(listing, alert.search_query || "");
+    const enrichedListing = { ...listing, relevance_analysis: relevance, relevance_score: relevance.score, relevance_flags: relevance.flags };
+    const prediction = predictPreference(enrichedListing, trainingModel);
+    const classification = applyTrainingOverrides(classifyListing(enrichedListing, filters, sellers, config), labelsByListing.get(Number(listing.id)), prediction, trainingModel);
+    const median = value.supported ? value.asking_price_estimate : 0;
+    const price = Number(listing.current_price || 0);
+    const risk = scoreListingRisk(enrichedListing, {
+      market: { median, priceRatio: median && price ? price / median : null, priceDeltaPercent: median && price ? ((price - median) / median) * 100 : null },
+      duplicate: { count: listing.duplicate_count, role: listing.duplicate_role }, filters
+    });
+    const riskFlags = [...value.risk_flags,
+      ...(classification.is_filtered ? ["classification_filtered"] : []),
+      ...(risk.riskLevel === "high" ? ["high_listing_risk"] : [])];
+    const buyingEligible = value.buying_eligible && !classification.is_filtered && risk.riskLevel !== "high";
+    const resaleEligible = value.resale.eligible && !classification.is_filtered && risk.riskLevel !== "high";
+    if ((alert.buying_eligible || alert.resale_eligible) && !buyingEligible && !resaleEligible) {
+      createAlert({ ...alert, delivery_status: "digest_skipped", digest_skipped_at: new Date().toISOString(), skip_reason: "recommendation_no_longer_eligible" });
+      continue;
+    }
+    if (riskFlags.length || classification.is_filtered) {
+      createAlert({ ...alert, delivery_status: "digest_skipped", digest_skipped_at: new Date().toISOString(), skip_reason: "current_risk_gate" });
+      continue;
+    }
+    valid.push({ ...alert, price: Number(listing.current_price), buying_eligible: buyingEligible,
+      resale_eligible: resaleEligible, comparable_range: value.comparable_range,
+      comparable_count: value.comparable_count, valuation_confidence: value.confidence,
+      asking_price_estimate: value.asking_price_estimate,
+      independent_seller_count: value.independent_seller_count, oldest_comparable_days: value.oldest_comparable_days,
+      value_savings_ratio: value.buying_savings_ratio,
+      risk_flags: riskFlags, independent_seller_count: value.independent_seller_count,
+      risk_level: risk.riskLevel, risk_reasons: risk.riskReasons,
+      details_sufficient: !riskFlags.includes("insufficient_details"),
+      estimated_resale_profit: value.resale.estimated_profit,
+      estimated_resale_asking_price: value.resale.estimated_asking_price,
+      estimated_resale_return: value.resale.return_on_total_cost });
+  }
+  return valid;
+}
+
+function serializeDelivery(task) {
+  const result = deliveryQueue.then(task);
+  deliveryQueue = result.then(() => undefined, () => undefined);
+  return result;
 }
 
 export function startTelegramDigestScheduler() {
@@ -477,6 +578,10 @@ export function formatAlertMessage(alert) {
     alert.explanation || "",
     alert.relevance ? `Match ${alert.relevance}` : "",
     alert.market_rating ? `Market ${alert.market_rating}` : "",
+    alert.comparable_range ? `Asking estimate S$${Number(alert.comparable_range.low).toLocaleString()}–S$${Number(alert.comparable_range.high).toLocaleString()} (${alert.comparable_count || 0} comps, ${alert.valuation_confidence || "unknown"})` : "",
+    Number.isFinite(Number(alert.value_savings_ratio)) ? `${Math.round(Number(alert.value_savings_ratio) * 100)}% below comparable asking median` : "",
+    alert.estimated_resale_profit ? `Est. resale profit S$${Number(alert.estimated_resale_profit).toLocaleString()}` : "",
+    Array.isArray(alert.risk_flags) && alert.risk_flags.length ? `Risks: ${alert.risk_flags.join(", ")}` : "",
     alert.reason || ""
   ].filter(Boolean);
   const bodyMessage = alert.message && (!alert.listing_id || String(alert.type || "").startsWith("scrape_health")) ? `\n${String(alert.message).trim()}` : "";
@@ -633,13 +738,19 @@ async function addBlacklistFilters(value) {
 
 function findExistingTelegramDelivery(alert) {
   const identity = alertIdentity(alert);
-  return getAlerts({ limit: 1000 }).find((item) => {
+  const deliveries = getAlerts({ limit: 1000 });
+  return deliveries.find((item) => {
     if (!item || item.error) return false;
+    if (item.delivery_status === "sending" && Date.now() - new Date(item.delivery_started_at || 0).getTime() > 10 * 60 * 1000) return false;
     if (alertIdentity(item) === identity) return true;
-    if (alert.type === "price_drop") return false;
-    return Number(item.listing_id || 0) === Number(alert.listing_id || -1)
-      && String(item.type || "") === String(alert.type || "")
-      && String(item.watch_id || "") === String(alert.watch_id || "");
+    if ((Number(item.listing_id || 0) !== Number(alert.listing_id || -1) && !(alert.duplicate_group_id && item.duplicate_group_id === alert.duplicate_group_id)) || String(item.type || "") !== String(alert.type || "")) return false;
+    if (alert.type === "price_drop") {
+      if (item.delivery_status === "queued" || item.price === alert.price) return true;
+      const previousPrice = Number(item.price || 0);
+      const currentPrice = Number(alert.price || 0);
+      return Boolean(item.sent_at) && !shouldRealertPriceDrop(previousPrice, currentPrice);
+    }
+    return Boolean(item.sent_at || item.delivery_status === "queued");
   }) || null;
 }
 

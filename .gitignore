@@ -1,4 +1,5 @@
 node_modules/
+/dist/
 .env
 
 # Local app state and secrets. Keep real data out of git.

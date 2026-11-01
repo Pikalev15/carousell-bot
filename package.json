@@ -10,6 +10,8 @@
     "start:core": "node src/server.js",
     "start:plus": "node src/server.js",
     "migrate": "node scripts/migrate-json-to-sqlite.js",
+    "build": "node scripts/build-dashboard.js",
+    "benchmark": "node scripts/benchmark-performance.js",
     "clean:images": "node scripts/clean-listing-images.js",
     "enrich:data": "node scripts/enrich-listing-data.js",
     "medians:default": "node scripts/apply-default-medians.js",
@@ -22,7 +24,10 @@
     "node": ">=22.5"
   },
   "dependencies": {
-    "nodemailer": "^9.0.3",
+    "nodemailer": "^10.3.1",
     "playwright": "^1.61.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
   }
 }

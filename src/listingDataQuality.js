@@ -129,6 +129,7 @@ export function cleanImageUrls(urls = []) {
 export function isBadImageUrl(url) {
   const lower = String(url || "").toLowerCase();
   if (!lower) return true;
+  if (/^https?:\/\/(?:sl3-cdn|mweb-cdn)\.karousell\.com\/(?:components|build)\//i.test(lower)) return true;
   if (BAD_IMAGE_PATTERN.test(lower)) return true;
   if (/\/u\/|\/user\//i.test(lower)) return true;
   if (/googleusercontent\.com\/.*=s(?:32|40|48|64|80|96|128)(?:-|$)/i.test(lower)) return true;

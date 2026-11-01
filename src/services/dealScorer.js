@@ -1,6 +1,11 @@
 import { buildDuplicateIndex, duplicateInfoForListing } from "./duplicateDetector.js";
-import { buildMarketStats, marketContextForListing } from "./marketStats.js";
+import { buildValuationIndex } from "../valuation.js";
 import { scoreListingRisk } from "./riskScorer.js";
+import { applyScopedDuplicateInfo } from "../duplicateGroups.js";
+import { classifyListing } from "../filterEngine.js";
+import { getDuplicateOverrides } from "../batchFeatures.js";
+import { analyzeListingRelevance } from "../relevanceClassifier.js";
+import { applyTrainingOverrides, predictPreference } from "../trainingModel.js";
 
 const DEFAULT_MAX_PER_SEARCH = 5;
 const DEFAULT_MIN_FINAL_SCORE = 50;
@@ -8,20 +13,23 @@ const DEFAULT_RECENT_HOURS = 24;
 const PLACEHOLDER_PRICES = new Set([0, 1, 8, 12, 88, 111, 123, 888, 8888, 9999, 12345, 99999]);
 const STOP_WORDS = new Set(["and", "for", "the", "with", "new", "used", "buy", "sell", "search"]);
 
-export function buildTopDealsBySearch({ listings = [], searches = [], filters = [], config = {}, now = new Date(), options = {} } = {}) {
-  const recentListings = listings.filter((listing) => isRecentListing(listing, now, options.recentHours || DEFAULT_RECENT_HOURS));
+export function buildTopDealsBySearch({ listings = [], searches = [], filters = [], labels = [], config = {}, now = new Date(), options = {} } = {}) {
   const enabledSearches = searches.filter((search) => search?.active !== false);
   const maxPerSearch = Number(options.maxPerSearch || DEFAULT_MAX_PER_SEARCH);
   const minScore = Number(options.minScore || config.digest?.minScore || DEFAULT_MIN_FINAL_SCORE);
-  const marketStats = buildMarketStats(listings, config);
-  const duplicateIndex = buildDuplicateIndex(listings);
+  const groupedListings = applyScopedDuplicateInfo(listings, { overrides: getDuplicateOverrides() });
+  const recentListings = groupedListings.filter((listing) => isRecentListing(listing, now, options.recentHours || DEFAULT_RECENT_HOURS));
+  const duplicateIndex = buildDuplicateIndex(groupedListings);
+  const valuations = buildValuationIndex(groupedListings, { resaleCosts: config.valuation?.resaleCosts ?? 10, minProfit: config.valuation?.minProfit ?? 30, minReturn: config.valuation?.minReturn ?? 0.15, now, priceFeedback: config.trainingModel?.price_feedback || {} });
+  const labelsByListing = new Map(labels.map((label) => [Number(label.listing_id), label]));
 
   return enabledSearches
     .map((search) => {
       const scored = recentListings
         .filter((listing) => matchesSearch(listing, search))
-        .map((listing) => scoreListingForSearch(listing, search, { filters, config, now, marketStats, duplicateIndex }))
-        .filter((deal) => deal.finalScore >= minScore);
+        .map((listing) => scoreListingForSearch(listing, search, { filters, config, now, duplicateIndex, valuationIndex: valuations, label: labelsByListing.get(Number(listing.id)) }))
+        .filter((deal) => deal.finalScore >= minScore && deal.riskLevel !== "high" && !deal.classificationFiltered
+          && !deal.valuation.risk_flags.length && (deal.valuation.buying_eligible || deal.valuation.resale.eligible));
       return {
         search,
         deals: dedupeScoredDeals(scored)
@@ -32,8 +40,15 @@ export function buildTopDealsBySearch({ listings = [], searches = [], filters = 
     .filter((section) => section.deals.length > 0);
 }
 
-export function scoreListingForSearch(listing, search, { filters = [], config = {}, now = new Date(), marketStats = null, duplicateIndex = null } = {}) {
-  const market = marketContextForListing(listing, marketStats || buildMarketStats([listing], config), config);
+export function scoreListingForSearch(listing, search, { filters = [], config = {}, now = new Date(), duplicateIndex = null, valuationIndex = null, allListings = [listing], label = null } = {}) {
+  const valuation = (valuationIndex || buildValuationIndex(allListings, { now })).forListing(listing);
+  const market = {
+    category: String(listing.category || "general").toLowerCase(),
+    median: valuation.supported ? valuation.asking_price_estimate : 0,
+    sampleSize: valuation.comparable_count,
+    priceDeltaPercent: valuation.asking_price_estimate && Number(listing.current_price) ? Math.round(((Number(listing.current_price) - valuation.asking_price_estimate) / valuation.asking_price_estimate) * 100) : null,
+    priceRatio: valuation.asking_price_estimate && Number(listing.current_price) ? Number(listing.current_price) / valuation.asking_price_estimate : null
+  };
   const duplicate = duplicateInfoForListing(listing, duplicateIndex);
   const price = priceDealScore(listing, search, market);
   const keyword = keywordScore(listing, search);
@@ -51,6 +66,21 @@ export function scoreListingForSearch(listing, search, { filters = [], config = 
       completeness.score * 0.08
   );
   const risk = scoreListingRisk(listing, { market, duplicate, filters, now });
+  const relevance = analyzeListingRelevance(listing, search?.query || "");
+  const enrichedListing = { ...listing, relevance_analysis: relevance, relevance_score: relevance.score, relevance_flags: relevance.flags };
+  const prediction = predictPreference(enrichedListing, config.trainingModel || {});
+  const classification = applyTrainingOverrides(classifyListing(enrichedListing, filters, config.sellers || [], config), label, prediction, config.trainingModel || {});
+  const classificationFiltered = classification.is_filtered;
+  if (classificationFiltered) {
+    valuation.risk_flags.push("classification_filtered");
+    valuation.buying_eligible = false;
+    valuation.resale.eligible = false;
+  }
+  if (risk.riskLevel === "high") {
+    valuation.risk_flags.push("high_listing_risk");
+    valuation.buying_eligible = false;
+    valuation.resale.eligible = false;
+  }
   const finalScore = clampScore(dealScore - risk.riskScore);
   const dealReasons = [
     ...price.reasons,
@@ -69,6 +99,9 @@ export function scoreListingForSearch(listing, search, { filters = [], config = 
     finalScore,
     score: finalScore,
     riskLevel: risk.riskLevel,
+    classificationFiltered,
+    classification,
+    preference: prediction,
     dealReasons,
     riskReasons: risk.riskReasons,
     reasons: [...dealReasons.slice(0, 4), ...risk.riskReasons.slice(0, 3)],
@@ -82,6 +115,7 @@ export function scoreListingForSearch(listing, search, { filters = [], config = 
       risk: risk.riskScore
     },
     market,
+    valuation,
     duplicate,
     price: Number(listing.current_price || 0)
   };

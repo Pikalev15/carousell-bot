@@ -133,8 +133,7 @@ export function scoreDeal(listing, config) {
 }
 
 function referenceMedian(listing, config) {
-  const candidates = [listing.market_median, config.categoryMedians?.[listing.category], config.categoryMedians?.electronics];
-  return Number(candidates.find((value) => Number(value) > 0) || 0);
+  return Number(Number(listing.market_median) > 0 ? listing.market_median : 0);
 }
 
 function computePriceScore(priceRatio, marketConfidence, accessory, bundle, price) {
@@ -270,11 +269,6 @@ function getBadPricerReasons(listing, phraseMatches, config) {
 
   if (config.badPricer.baitPrices.includes(Number(listing.current_price))) {
     reasons.push(`Bait or placeholder price: $${listing.current_price}`);
-  }
-
-  const median = config.categoryMedians[listing.category];
-  if (median && listing.current_price > median * config.badPricer.overMedianMultiplier) {
-    reasons.push(`Price is above ${config.badPricer.overMedianMultiplier}x category median`);
   }
 
   return reasons;

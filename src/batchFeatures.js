@@ -1,11 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { applyScopedDuplicateInfo } from "./duplicateGroups.js";
 import { getPriceHistory, getState, getWatchedSearches, readJson, upsertWatchedSearch, writeJson } from "./store.js";
+import { validateInputLengths } from "./inputLimits.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dataDir = path.resolve(__dirname, "..", "data");
+const dataDir = process.env.CAROUSELL_LOCAL_DATA_DIR || (process.env.CAROUSELL_DB_PATH
+  ? path.dirname(path.resolve(process.env.CAROUSELL_DB_PATH)) : path.resolve(__dirname, "..", "data"));
 const localPaths = {
   duplicateOverrides: path.join(dataDir, "duplicate-overrides.local.json"),
   listingSnoozes: path.join(dataDir, "listing-snoozes.local.json")
@@ -18,6 +20,16 @@ export async function getScopedListings() {
 
 export function getDuplicateOverrides() {
   return readLocalJson("duplicateOverrides", []);
+}
+
+export function getDuplicateOverridesVersion() {
+  try {
+    const stat = statSync(localPaths.duplicateOverrides, { bigint: true });
+    return `${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+  } catch (error) {
+    if (error.code === "ENOENT") return "missing";
+    throw error;
+  }
 }
 
 export function addDuplicateOverride(listingIdA, listingIdB, action) {
@@ -114,10 +126,13 @@ export async function importBundle(bundle) {
 
   for (const watch of watchedSearches) {
     if (!watch || typeof watch !== "object" || !String(watch.query || "").trim()) throw new Error("Every watched search must include a query");
+    validateInputLengths(watch);
   }
   for (const filter of filters) {
     if (!filter || typeof filter !== "object" || !String(filter.phrase || "").trim()) throw new Error("Every filter must include a phrase");
+    validateInputLengths(filter);
   }
+  for (const target of config.priceTargets || []) validateInputLengths(target);
 
   const currentConfig = await readJson("config");
   await writeJson("filters", filters.map((filter, index) => ({ id: filter.id || index + 1, type: filter.type || "blacklist", phrase: String(filter.phrase).trim(), reason: filter.reason || "Imported" })));

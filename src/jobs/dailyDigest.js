@@ -86,11 +86,14 @@ export async function runDailyDigest({ now = new Date(), env = process.env, logg
     return { skipped: true, reason };
   }
 
-  const [listings, filters, watchedSearches] = await Promise.all([
+  const [listings, filters, sellers, watchedSearches, labels] = await Promise.all([
     readJson("listings"),
     readJson("filters"),
-    getWatchedSearches()
+    readJson("sellers"),
+    getWatchedSearches(),
+    readJson("labels")
   ]);
+  const trainingModel = await readJson("trainingModel");
   const enabledSearches = watchedSearches.filter((search) => search.active !== false);
   if (enabledSearches.length === 0) {
     logger.info?.("[dailyDigest] No enabled saved searches; skipping.");
@@ -101,7 +104,8 @@ export async function runDailyDigest({ now = new Date(), env = process.env, logg
     listings,
     searches: enabledSearches,
     filters,
-    config: appConfig,
+    labels,
+    config: { ...appConfig, sellers, trainingModel },
     now
   });
 

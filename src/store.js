@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { validateInputLengths } from "./inputLimits.js";
 
 let DatabaseSync = null;
 try {
@@ -52,6 +53,12 @@ export function getStoreVersion() {
 
 export function getDerivedListingsVersion() {
   return derivedListingsVersion;
+}
+
+export function getDerivedListingsCacheToken() {
+  if (!db) return null;
+  const externalVersion = Number(db.prepare("PRAGMA data_version").get().data_version || 0);
+  return `${derivedListingsVersion}:${externalVersion}`;
 }
 
 export async function readJson(name) {
@@ -177,6 +184,17 @@ export function getPriceHistory(listingId) {
     .all(Number(listingId));
 }
 
+export function getPriceHistories(listingIds = []) {
+  const ids = [...new Set((listingIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))];
+  const histories = new Map(ids.map((id) => [id, []]));
+  if (!db || !ids.length) return histories;
+  const placeholders = ids.map(() => "?").join(",");
+  for (const row of db.prepare(`SELECT listing_id, price, recorded_at FROM price_history WHERE listing_id IN (${placeholders}) ORDER BY listing_id, recorded_at ASC, id ASC`).all(...ids)) {
+    histories.get(Number(row.listing_id))?.push(row);
+  }
+  return histories;
+}
+
 export function getWatchedSearches() {
   if (!db) return readJsonFile("watchedSearches", []);
   return db
@@ -192,9 +210,10 @@ export function getWatchedSearch(id) {
 }
 
 export function upsertWatchedSearch(input) {
+  const existing = input.id ? getWatchedSearch(input.id) : null;
+  validateInputLengths(input, existing || {});
   if (!db) return upsertJsonWatchedSearch(input);
   const now = new Date().toISOString();
-  const existing = input.id ? getWatchedSearch(input.id) : null;
   const next = {
     id: existing?.id || input.id || nextWatchedSearchId(),
     query: String(input.query || existing?.query || "").trim(),
@@ -432,6 +451,8 @@ function ensureSchema() {
       price REAL NOT NULL,
       recorded_at TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS price_history_listing_time
+      ON price_history (listing_id, recorded_at, id, price);
     CREATE TABLE IF NOT EXISTS alerts (
       id INTEGER PRIMARY KEY,
       type TEXT NOT NULL,

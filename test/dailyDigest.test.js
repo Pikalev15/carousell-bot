@@ -14,9 +14,11 @@ test("deal scorer selects recent matching listings and filters weak deals", () =
   const listings = [
     {
       id: 1,
-      title: "Nvidia RTX 3070 graphics card",
-      description: "Working well",
+      title: "Nvidia RTX 3070 8GB graphics card",
+      description: "Working well, tested, complete listing with clear condition details",
       category: "graphics card",
+      condition: "good",
+      seller_id: "target-1",
       current_price: 280,
       market_median: 360,
       scraped_at: "2026-07-10T08:30:00+08:00",
@@ -36,7 +38,7 @@ test("deal scorer selects recent matching listings and filters weak deals", () =
     },
     {
       id: 3,
-      title: "Nvidia RTX 3070 graphics card duplicate",
+      title: "Nvidia RTX 3070 8GB graphics card duplicate",
       description: "Working well",
       category: "graphics card",
       current_price: 290,
@@ -45,9 +47,11 @@ test("deal scorer selects recent matching listings and filters weak deals", () =
     },
     {
       id: 4,
-      title: "RTX 3070 scraped today but listed last week",
-      description: "Freshly scraped candidate",
+      title: "Nvidia RTX 3070 8GB graphics card",
+      description: "Freshly scraped candidate with detailed working condition and accessories",
       category: "graphics card",
+      condition: "good",
+      seller_id: "target-4",
       current_price: 260,
       market_median: 360,
       listed_age_minutes: 7 * 24 * 60,
@@ -56,7 +60,8 @@ test("deal scorer selects recent matching listings and filters weak deals", () =
       seller_rating: 4.8,
       seller_review_count: 11,
       carousell_id: "d"
-    }
+    },
+    ...[350, 360, 370, 380, 390].map((price, index) => ({ id: 10 + index, title: "Nvidia RTX 3070 8GB graphics card", description: "Comparable working listing with tested condition details", category: "graphics card", condition: "good", current_price: price, seller_id: `comp-${index}`, scraped_at: "2026-07-10T08:00:00+08:00" }))
   ];
 
   const sections = buildTopDealsBySearch({ listings, searches, now, filters: [], config: {}, options: { minScore: 58 } });

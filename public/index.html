@@ -3,6 +3,7 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="preload" href="/assets/fonts/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
     <title>Carousell Bot</title>
     <script>
       document.documentElement.dataset.theme = localStorage.getItem("theme") || "dark";
@@ -20,14 +21,14 @@
             <span></span>
           </span>
           <div class="brand-copy">
-            <p class="eyebrow">Deal intelligence</p>
             <h1>Carousell Bot</h1>
+            <p>Your deal desk</p>
           </div>
         </div>
         <nav>
-          <button class="nav-button active" data-view="dashboard" aria-label="Dashboard">
+          <button class="nav-button active" data-view="dashboard" aria-label="Overview" aria-current="page">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13a8 8 0 0 1 16 0"/><path d="m12 13 4-5"/><path d="M5 17h14"/></svg>
-            <span>Dashboard</span>
+            <span class="nav-label-desktop">Overview</span><span class="nav-label-mobile">Home</span>
           </button>
           <button class="nav-button" data-view="search" aria-label="Search">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6"/><path d="m16 16 4 4"/></svg>
@@ -39,20 +40,20 @@
           </button>
           <button class="nav-button" data-view="watchlist" aria-label="Watchlist">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v16l-6-3-6 3z"/><path d="M9 9h6"/></svg>
-            <span>Watchlist</span>
+            <span class="nav-label-desktop">Watchlist</span><span class="nav-label-mobile">Watch</span>
           </button>
           <button class="nav-button" data-view="activity" aria-label="Activity">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h4l2-6 4 12 2-6h4"/></svg>
             <span>Activity</span>
           </button>
-          <button class="nav-button" data-view="settings" aria-label="Filters">
+          <button class="nav-button" data-view="settings" aria-label="Settings">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M7 12h10M10 17h4"/><circle cx="8" cy="7" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="11" cy="17" r="1.8"/></svg>
-            <span>Filters</span>
+            <span>Settings</span>
           </button>
         </nav>
         <div class="sidebar-utilities" aria-label="Display controls">
-          <button id="theme-toggle" class="utility-button" type="button" aria-pressed="false">Light mode</button>
-          <button id="density-toggle" class="utility-button" type="button" aria-pressed="false">Compact</button>
+          <button id="theme-toggle" data-theme-toggle class="utility-button" type="button" aria-pressed="false">Light mode</button>
+          <button id="density-toggle" data-density-toggle class="utility-button" type="button" aria-pressed="false">Compact</button>
         </div>
         <button id="alerts-toggle" class="alert-bell" type="button" aria-label="Open alerts" aria-expanded="false" aria-controls="alerts-panel">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>
@@ -61,11 +62,11 @@
       </aside>
 
       <main>
+        <p id="load-status" class="notice" role="status" hidden></p>
         <section id="dashboard" class="view active">
           <div class="toolbar">
             <div>
-              <p class="eyebrow">Market scan</p>
-              <h2>Dashboard</h2>
+              <h2>Overview</h2>
             </div>
             <div class="toolbar-actions">
               <button id="refresh">Refresh</button>
@@ -73,63 +74,58 @@
           </div>
           <div class="dashboard-hero">
             <div>
-              <p class="eyebrow">Live command center</p>
-              <h3>Deal intelligence at a glance</h3>
-              <p class="section-caption">Track pipeline health, filter pressure, and high-signal buying opportunities without scrolling through every listing.</p>
+              <h3>Find a better price.</h3>
+              <p class="section-caption">Search Carousell. Find a fair price.</p>
             </div>
             <form id="dashboard-search-form" class="command-bar dashboard-command">
-              <input id="dashboard-query" placeholder="Search Carousell from here..." aria-label="Dashboard search">
-              <button type="submit">Search web</button>
+              <input id="dashboard-query" maxlength="200" placeholder="RTX 3070, MacBook, camera…" aria-label="Dashboard search">
+              <button type="submit">Search Carousell</button>
             </form>
           </div>
           <div id="stats" class="stats dashboard-stats"></div>
-          <div id="scheduler-widget" class="scheduler-widget"></div>
-          <section class="dashboard-panel health-panel-wide">
-            <div class="section-bar flush">
-              <div>
-                <h3>NAS Health</h3>
-                <p class="section-caption">Runtime, scheduler, Telegram, and target status.</p>
-              </div>
+          <div class="section-bar">
+            <div>
+              <h3>Worth reviewing</h3>
+              <p class="section-caption">The highest-ranked finds from your recent searches.</p>
             </div>
-            <div id="nas-health" class="health-grid health-grid-wide"></div>
-          </section>
+            <button id="browse-listings" type="button">All listings</button>
+          </div>
+          <div id="deals" class="grid deal-grid"></div>
           <div class="dashboard-panels">
             <section class="dashboard-panel panel-primary">
               <div class="section-bar flush">
                 <div>
-                  <h3>Opportunity Pipeline</h3>
-                  <p class="section-caption">What needs attention right now.</p>
+                  <h3>Review queue</h3>
+                  <p class="section-caption">Promising deals and fresh listings.</p>
                 </div>
               </div>
               <div id="dashboard-pipeline" class="pipeline-list"></div>
             </section>
             <section class="dashboard-panel">
-              <h3>Market Health</h3>
+              <h3>Your market</h3>
               <div id="dashboard-health" class="health-grid"></div>
             </section>
             <section class="dashboard-panel">
-              <h3>Activity Timeline</h3>
+              <h3>Latest activity</h3>
               <div id="dashboard-activity" class="activity-list"></div>
             </section>
           </div>
-          <div class="section-bar">
-            <div>
-              <h3>Top Deal Candidates</h3>
-              <p class="section-caption">A short shortlist only — use Listings for full browsing.</p>
-            </div>
-          </div>
-          <div id="deals" class="grid deal-grid"></div>
+          <section class="monitoring-section">
+            <h3>Monitoring</h3>
+            <p class="section-caption">Saved searches, alerts, and service status.</p>
+            <div id="scheduler-widget" class="scheduler-widget"></div>
+            <div id="nas-health" class="health-grid health-grid-wide"></div>
+          </section>
         </section>
 
         <section id="search" class="view">
           <div class="toolbar">
             <div>
-              <p class="eyebrow">Carousell web search</p>
               <h2>Search</h2>
             </div>
           </div>
           <form id="search-form" class="search-row">
-            <input id="search-input" name="query" placeholder="Search MacBook, AirPods, camera..." required>
+            <input aria-label="Search Carousell" id="search-input" name="query" maxlength="200" placeholder="Search MacBook, AirPods, camera..." required>
             <input id="search-min-price" name="min_price" type="number" min="0" step="1" value="1" aria-label="Minimum price">
             <input id="search-max-price" name="max_price" type="number" min="0" step="1" placeholder="Max $" aria-label="Maximum price">
             <input id="search-location" name="location" placeholder="Location" aria-label="Location filter">
@@ -157,17 +153,16 @@
           <div id="search-summary" class="notice"></div>
           <div id="search-diagnostics" class="diagnostics-grid" aria-label="Search diagnostics"></div>
           <div id="search-results" class="grid"></div>
-          <h3>Recent Searches</h3>
+          <h3>Recent searches</h3>
           <div id="search-history" class="table"></div>
         </section>
 
         <section id="listings" class="view">
           <div class="toolbar">
             <div>
-              <p class="eyebrow">Classified posts</p>
-              <h2>Listings</h2>
+              <h2 tabindex="-1">Listings</h2>
             </div>
-            <select id="listing-filter">
+            <select id="listing-filter" aria-label="Listing visibility">
               <option value="all" selected>All visible</option>
               <option value="clean">Clean WTS</option>
               <option value="filtered">Filtered</option>
@@ -196,29 +191,28 @@
             <button id="clear-price-filters">Clear</button>
           </div>
           <div id="listing-list" class="grid"></div>
+          <button id="load-more-listings" type="button" hidden aria-label="Load more listings">Load more listings</button>
         </section>
 
         <section id="watchlist" class="view">
           <div class="toolbar">
             <div>
-              <p class="eyebrow">Saved searches</p>
               <h2>Watchlist</h2>
             </div>
           </div>
           <form id="watchlist-form" class="form-row">
-            <input name="query" placeholder="Search to watch" required aria-label="Watched search query">
+            <input name="query" maxlength="200" placeholder="Search to watch" required aria-label="Watched search query">
             <input name="price_ceiling" type="number" min="0" step="1" placeholder="Max S$" aria-label="Price ceiling">
-            <input name="category" placeholder="Category" aria-label="Category">
+            <input name="category" maxlength="120" placeholder="Category" aria-label="Category">
             <button>Add watch</button>
           </form>
           <div id="preset-quick-list" class="preset-grid" aria-label="Category preset quick monitors"></div>
           <div class="preset-panel">
             <div>
-              <p class="eyebrow">Price targets</p>
               <h3>Ping me below a price</h3>
             </div>
             <form id="price-target-form" class="preset-form">
-              <input name="query" placeholder="rtx 3070" required aria-label="Price target query">
+              <input name="query" maxlength="200" placeholder="rtx 3070" required aria-label="Price target query">
               <input name="target_price" type="number" min="1" step="1" placeholder="Under S$" required aria-label="Target price">
               <button type="submit">Add target</button>
             </form>
@@ -226,7 +220,6 @@
           </div>
           <div class="preset-panel">
             <div>
-              <p class="eyebrow">Category preset</p>
               <h3>Preset terms</h3>
             </div>
             <form id="preset-form" class="preset-form">
@@ -242,7 +235,6 @@
         <section id="activity" class="view">
           <div class="toolbar">
             <div>
-              <p class="eyebrow">Operational timeline</p>
               <h2>Activity</h2>
             </div>
           </div>
@@ -252,18 +244,24 @@
         <section id="settings" class="view">
           <div class="toolbar">
             <div>
-              <p class="eyebrow">System preferences</p>
               <h2>Settings</h2>
             </div>
           </div>
+          <div class="mobile-display-controls">
+            <h3>Display</h3>
+            <div class="actions">
+              <button id="settings-theme-toggle" data-theme-toggle type="button" aria-pressed="false">Light mode</button>
+              <button id="settings-density-toggle" data-density-toggle type="button" aria-pressed="false">Compact</button>
+            </div>
+          </div>
           <form id="filter-form" class="form-row">
-            <input name="phrase" placeholder="Phrase to block" required>
-            <select name="type">
+            <input name="phrase" maxlength="200" placeholder="Phrase to block" required aria-label="Phrase to block">
+            <select name="type" aria-label="Filter type">
               <option value="blacklist">Word blacklist</option>
               <option value="spam_keyword">Spam keyword</option>
               <option value="bad_pricer">Stupid pricer</option>
             </select>
-            <input name="reason" placeholder="Reason">
+            <input name="reason" maxlength="500" placeholder="Reason" aria-label="Filter reason">
             <button>Add</button>
           </form>
           <div id="filters" class="table"></div>
@@ -273,7 +271,7 @@
             <div id="training-benchmark" class="training-benchmark"></div>
             <button id="retrain-model">Retrain from labels</button>
           </div>
-          <h3>Telegram Notifications</h3>
+          <h3>Telegram notifications</h3>
           <form id="telegram-form" class="form-row">
             <input name="botToken" type="password" placeholder="Bot token" autocomplete="off" aria-label="Telegram bot token">
             <input name="chatId" placeholder="Chat ID" aria-label="Telegram chat ID">
@@ -287,7 +285,7 @@
             <div id="telegram-status" class="training-stats"></div>
             <button id="telegram-test" type="button">Send test message</button>
           </div>
-          <h3>Email Digest</h3>
+          <h3>Email digest</h3>
           <form id="digest-email-form" class="form-row">
             <input name="gmailUser" type="email" placeholder="Gmail address" autocomplete="username" aria-label="Gmail address">
             <input name="gmailAppPassword" type="password" placeholder="Gmail app password" autocomplete="new-password" aria-label="Gmail app password">
@@ -303,14 +301,14 @@
             <div id="digest-email-status" class="training-stats"></div>
             <button id="digest-email-test" type="button">Send test email</button>
           </div>
-          <h3>Backup & Restore</h3>
+          <h3>Backup & restore</h3>
           <div class="training-panel">
             <div id="backup-status" class="training-stats"></div>
             <button type="button" data-export-config="true">Export backup</button>
             <input id="backup-import-file" type="file" accept="application/json,.json" aria-label="Backup JSON file">
             <button type="button" data-import-config="true">Import backup</button>
           </div>
-          <h3>Blocked Sellers</h3>
+          <h3>Blocked sellers</h3>
           <div id="sellers" class="table"></div>
         </section>
       </main>
@@ -336,7 +334,6 @@
     <dialog id="notification-modal" class="notification-modal">
       <div class="modal-header notification-modal-header">
         <div>
-          <p class="eyebrow">Notification detail</p>
           <h3 id="notification-title">Alert</h3>
         </div>
         <button id="notification-close" type="button">Close</button>
@@ -350,6 +347,5 @@
     <script src="/refined-feedback.js"></script>
     <script src="/duplicate-ui.js"></script>
     <script src="/likes-ui.js"></script>
-    <script src="/notification-detail.js"></script>
   </body>
 </html>

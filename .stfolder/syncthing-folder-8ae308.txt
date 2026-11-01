@@ -1,0 +1,5 @@
+# This directory is a Syncthing folder marker.
+# Do not delete.
+
+folderID: lev-carousell-bot-source
+created: 2026-10-29T13:41:16Z

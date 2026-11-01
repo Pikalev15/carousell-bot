@@ -92,3 +92,35 @@ test("labelPolarity supports refined labels", () => {
   assert.equal(labelPolarity("overpriced"), "negative");
   assert.equal(labelPolarity("unmarked"), "neutral");
 });
+
+test("overpriced feedback updates product price evidence without disliking title tokens or sellers", () => {
+  const model = trainModel([{ id: 40, title: "RTX 3070 graphics card", category: "graphics card", seller_id: "seller" }], [
+    { listing_id: 40, refined_rating: "overpriced", price_snapshot: 500, product_snapshot: { product_keys: ["graphics-card:rtx-3070"] }, valuation_snapshot: { asking_price_estimate: 400 } }
+  ]);
+  assert.equal(model.price_feedback["graphics-card:rtx-3070"].mean_price_ratio, 1.25);
+  assert.equal(model.example_count, 0);
+  assert.equal(model.seller_weights.seller, undefined);
+});
+
+test("near-market too-expensive labels learn a bounded tighter savings gate only from supported evidence", () => {
+  const rows = [
+    { id: 60, title: "RTX 3070", seller_id: "s", current_price: 390, condition: "good", description: "Working card", scraped_at: new Date().toISOString() }
+  ];
+  const supported = trainModel(rows, Array.from({ length: 3 }, () => ({ listing_id: 60, refined_rating: "bad_deal", price_snapshot: 390,
+    product_snapshot: { product_keys: ["rtx:3070-base-8gb"] }, valuation_snapshot: { asking_price_estimate: 400, supported: true } })));
+  assert.equal(supported.price_feedback["rtx:3070-base-8gb"].count, 3);
+  const unsupported = trainModel(rows, [{ listing_id: 60, refined_rating: "bad_deal", price_snapshot: 390,
+    product_snapshot: { product_keys: ["rtx:3070-base-8gb"] }, valuation_snapshot: { asking_price_estimate: 400, supported: false } }]);
+  assert.equal(unsupported.price_feedback["rtx:3070-base-8gb"], undefined);
+});
+
+test("held-out feedback quality groups duplicate listings together and reports insufficient evidence honestly", () => {
+  const rows = Array.from({ length: 25 }, (_, index) => ({ id: index + 1, duplicate_group_id: `group-${index}`, title: `item${index}`, seller_id: `seller-${index}` }));
+  const labels = rows.map((listing, index) => ({ listing_id: listing.id, refined_rating: index % 2 ? "bad_deal" : "good_deal" }));
+  const model = trainModel(rows, labels);
+  assert.equal(model.held_out_quality.status, "preference_evaluated");
+  assert.equal(model.held_out_quality.target, "user_preference");
+  assert.equal(model.held_out_quality.sample_count, 5);
+  assert.equal(model.held_out_quality.grouping, "duplicate_groups");
+  assert.equal(trainModel(listings, [{ listing_id: 1, refined_rating: "good_deal" }]).held_out_quality.status, "insufficient_evidence");
+});

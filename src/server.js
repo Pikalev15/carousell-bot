@@ -1,9 +1,15 @@
 import http from "node:http";
+import { existsSync } from "node:fs";
 import { Readable } from "node:stream";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { gzipSync } from "node:zlib";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { classifyListing, scoreDeal } from "./filterEngine.js";
+import { buildValuationIndex } from "./valuation.js";
+import { scoreListingRisk } from "./services/riskScorer.js";
+import { applyScopedDuplicateInfo } from "./duplicateGroups.js";
+import { getDuplicateOverrides } from "./batchFeatures.js";
 import { extractLocation, hydrateCarousellListings, refreshCarousellListingDetails, searchCarousell } from "./carousellSearch.js";
 import { lookupMsrpFromGoogle } from "./msrpSearch.js";
 import { getCachedImage, proxiedImageUrl } from "./imageCache.js";
@@ -22,6 +28,7 @@ import {
   getAlerts,
   getDatabase,
   getPriceHistory,
+  getPriceHistories,
   getState,
   getWatchedSearch,
   getWatchedSearches,
@@ -32,13 +39,15 @@ import {
   upsertWatchedSearch,
   writeJson
 } from "./store.js";
-import { labelPolarity, predictPreference, trainModel } from "./trainingModel.js";
+import { applyTrainingOverrides, predictPreference, trainModel } from "./trainingModel.js";
 import { installPlusRuntime } from "./plusRuntime.js";
 import { aggregateWatchedSearchDiagnostics, attachScrapeMetadataToSearchSummary } from "./serverSearchDiagnostics.js";
-import { isQueuedTelegramAlert, telegramAlertSettings } from "./telegramNotificationPolicy.js";
+import { isQueuedTelegramAlert, shouldRealertPriceDrop, telegramAlertSettings } from "./telegramNotificationPolicy.js";
+import { validateInputLengths } from "./inputLimits.js";
+import { isBadImageUrl } from "./listingDataQuality.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const publicDir = path.resolve(__dirname, "..", "public");
+const publicDir = path.resolve(__dirname, "..", existsSync(path.resolve(__dirname, "..", "dist")) ? "dist" : "public");
 const port = Number(process.env.PORT || 3000);
 const scheduler = new SearchScheduler(runWatchedSearch);
 const dailyDigest = createDailyDigestJob();
@@ -54,9 +63,9 @@ const server = http.createServer(async (request, response) => {
       return;
     }
 
-    await serveStatic(url.pathname, response);
+    await serveStatic(url.pathname, request, response);
   } catch (error) {
-    sendJson(response, 500, { error: error.message });
+    sendJson(response, error.statusCode || 500, { error: error.message });
   }
 });
 
@@ -244,6 +253,7 @@ async function handleApi(request, response, url) {
 
   if (request.method === "POST" && url.pathname === "/api/search") {
     const body = await readBody(request);
+    validateInputLengths(body);
     const query = String(body.query || "").trim();
     const parsedQuery = parseSearchQuery(query, { intent: body.intent });
     const mode = body.mode === "more" ? "more" : body.mode === "local" ? "local" : "web";
@@ -327,6 +337,7 @@ async function handleApi(request, response, url) {
 
   if (request.method === "POST" && url.pathname === "/api/filters/blacklist") {
     const body = await readBody(request);
+    validateInputLengths(body);
     const filters = await readJson("filters");
     const nextId = Math.max(0, ...filters.map((filter) => filter.id)) + 1;
     const next = {
@@ -369,6 +380,7 @@ async function handleApi(request, response, url) {
   if (request.method === "POST" && url.pathname.startsWith("/api/sellers/blacklist/")) {
     const sellerId = decodeURIComponent(url.pathname.split("/").pop());
     const body = await readBody(request);
+    validateInputLengths(body);
     const sellers = await readJson("sellers");
     if (!sellers.some((seller) => seller.seller_id === sellerId)) {
       sellers.push({
@@ -672,17 +684,25 @@ function buildListings(state, query = "", options = {}) {
   const maxAgeHours = options.maxAgeHours === null || options.maxAgeHours === undefined || options.maxAgeHours === "" ? null : Number(options.maxAgeHours);
   const locationNeedle = String(options.location || "").trim().toLowerCase();
   const labelsByListing = new Map((state.labels || []).map((label) => [Number(label.listing_id), label]));
-  const marketMedians = calculateMarketMedians(state.listings || []);
-  const marketInsights = buildMarketInsights(state.listings || []);
-  const duplicateGroups = buildDuplicateGroups(state.listings || []);
-  return state.listings
+  const priceHistories = getPriceHistories((state.listings || []).map((listing) => listing.id));
+  const groupedListings = applyScopedDuplicateInfo(state.listings || [], { overrides: getDuplicateOverrides() });
+  const groupedById = new Map(groupedListings.map((item) => [Number(item.id), item]));
+  const valuations = buildValuationIndex(groupedListings, {
+    resaleCosts: state.config?.valuation?.resaleCosts ?? 10,
+    minProfit: state.config?.valuation?.minProfit ?? 30,
+    minReturn: state.config?.valuation?.minReturn ?? 0.15,
+    priceFeedback: state.trainingModel?.price_feedback || {}
+  });
+  const valuationEnabled = state.config?.valuation?.mode !== "shadow";
+  const duplicateGroups = new Map(groupedListings.map((item) => [Number(item.id), item]));
+  return groupedListings
     .map((listing) => ({ listing, queryMatch: hasQueryRules ? analyzeQueryMatch(listing, effectiveQuery) : null }))
     .filter(({ queryMatch }) => !hasQueryRules || queryMatch.score >= 22)
     .map(({ listing, queryMatch }) => {
       const baseListing = {
         ...listing,
         location: resolveListingLocation(listing),
-        market_median: marketMedians[listing.category] || null
+        market_median: null
       };
       const relevance = analyzeListingRelevance(baseListing, effectiveQuery);
       const normalizedListing = {
@@ -694,29 +714,57 @@ function buildListings(state, query = "", options = {}) {
       const explicitLabel = labelsByListing.get(Number(listing.id));
       const prediction = predictPreference(normalizedListing, state.trainingModel);
       const classification = applyTrainingOverrides(classifyListing(normalizedListing, state.filters, state.sellers, state.config), explicitLabel, prediction, state.trainingModel);
-      const scoreInput = { ...normalizedListing, training: prediction };
-      const score = classification.is_filtered ? null : scoreDeal(scoreInput, state.config);
-      const marketInsight = marketInsights.get(Number(normalizedListing.id)) || unknownMarketInsight();
+      const valuation = valuations.forListing(normalizedListing);
       const duplicateInfo = duplicateGroups.get(Number(normalizedListing.id)) || singleDuplicateInfo(normalizedListing);
+      const marketMedian = valuation.supported ? valuation.asking_price_estimate : 0;
+      const currentPrice = Number(normalizedListing.current_price || 0);
+      const listingRisk = scoreListingRisk(normalizedListing, {
+        market: { median: marketMedian, priceRatio: marketMedian && currentPrice ? currentPrice / marketMedian : null,
+          priceDeltaPercent: marketMedian && currentPrice ? ((currentPrice - marketMedian) / marketMedian) * 100 : null },
+        duplicate: { count: duplicateInfo.duplicate_count, role: duplicateInfo.duplicate_role }, filters: state.filters
+      });
+      if (classification.is_filtered) {
+        valuation.risk_flags.push("classification_filtered");
+        valuation.buying_eligible = false;
+        valuation.resale.eligible = false;
+      }
+      if (listingRisk.riskLevel === "high") {
+        valuation.risk_flags.push("high_listing_risk");
+        valuation.buying_eligible = false;
+        valuation.resale.eligible = false;
+      }
+      normalizedListing.market_median = valuation.supported ? valuation.asking_price_estimate : null;
+      const delta = valuation.asking_price_estimate && Number(normalizedListing.current_price)
+        ? Math.round(((Number(normalizedListing.current_price) - valuation.asking_price_estimate) / valuation.asking_price_estimate) * 100) : null;
+      const marketInsight = { ...valuation, rating: !valuation.supported ? "unknown" : delta <= -20 ? "great" : delta >= 35 ? "overpriced" : "fair",
+        median_price: valuation.supported ? valuation.asking_price_estimate : null, sample_size: valuation.comparable_count, price_delta_percent: delta,
+        risk_level: listingRisk.riskLevel, risk_reasons: listingRisk.riskReasons };
+      normalizedListing.market_insight = marketInsight;
+      const score = classification.is_filtered ? null : scoreDeal({ ...normalizedListing, training: prediction }, state.config);
       if (score) {
         score.training_preference = prediction.preference_score;
-        score.market_adjustment = marketScoreAdjustment(marketInsight);
-        score.deal_score = clampScore(Number(score.deal_score || 0) + score.market_adjustment);
-        score.is_deal = score.deal_score >= Number(state.config.dealThreshold || 70);
+        score.market_adjustment = 0;
+        score.risk_level = listingRisk.riskLevel;
+        score.risk_reasons = listingRisk.riskReasons;
+        score.valuation = valuation;
+        score.buying_eligible = valuation.buying_eligible;
+        score.is_deal = !classification.is_filtered && listingRisk.riskLevel !== "high" && valuation.risk_flags.length === 0 && (valuationEnabled
+          ? valuation.buying_eligible && Number(score.confidence_score || 0) >= 50 && Number(score.penalty || 0) < 35
+          : Boolean(score.is_deal));
         score.explanation = buildScoreExplanation(score, classification, prediction, marketInsight);
       }
       return {
         ...normalizedListing,
         image_urls: proxiedListingImages(normalizedListing),
         original_image_urls: Array.isArray(normalizedListing.image_urls) ? normalizedListing.image_urls : [],
-        market_insight: marketInsight,
+        market_insight: normalizedListing.market_insight,
         duplicate_group_id: duplicateInfo.duplicate_group_id,
         duplicate_count: duplicateInfo.duplicate_count,
         duplicate_role: duplicateInfo.duplicate_role,
         classification,
         training: prediction,
         seller_reputation: sellerReputation(normalizedListing.seller_id, state.trainingModel),
-        price_history: getPriceHistory(normalizedListing.id),
+        price_history: priceHistories.get(Number(normalizedListing.id)) || [],
         search_relevance: queryMatch,
         relevance_analysis: relevance,
         score
@@ -773,18 +821,33 @@ function buildMarketInsights(listings = []) {
   for (const listing of listings) {
     const price = Number(listing.current_price || 0);
     if (price <= 1 || price > 100000) continue;
-    for (const key of marketKeys(listing)) {
-      if (!buckets.has(key)) buckets.set(key, []);
-      buckets.get(key).push(price);
+    const keys = marketKeys(listing);
+    for (const key of keys) {
+      if (!buckets.has(key)) buckets.set(key, { prices: [], categories: new Set() });
+      const bucket = buckets.get(key);
+      bucket.prices.push(price);
+      bucket.categories.add(keys[0]);
     }
   }
-
+  const bucketPrices = new Map([...buckets].map(([key, bucket]) => [key, uniquePrices(bucket.prices)]));
+  const summaries = new Map();
   const insights = new Map();
   for (const listing of listings) {
     const price = Number(listing.current_price || 0);
-    const prices = uniquePrices(marketKeys(listing).flatMap((key) => buckets.get(key) || []));
-    const median = medianPrice(prices);
-    if (!median || prices.length < 3 || price <= 1) {
+    const keys = marketKeys(listing);
+    const titleBucket = buckets.get(keys[2]);
+    const crossCategory = titleBucket && (titleBucket.categories.size > 1 || !titleBucket.categories.has(keys[0]));
+    // The category already contains its narrower title buckets. Only a
+    // cross-category prefix can add prices; reuse each resulting median.
+    const summaryKey = JSON.stringify([keys[0], crossCategory ? keys[2] : null]);
+    if (!summaries.has(summaryKey)) {
+      const prices = crossCategory
+        ? uniquePrices([...(bucketPrices.get(keys[0]) || []), ...bucketPrices.get(keys[2])])
+        : bucketPrices.get(keys[0]) || [];
+      summaries.set(summaryKey, { median: medianPrice(prices), sampleSize: prices.length });
+    }
+    const { median, sampleSize } = summaries.get(summaryKey);
+    if (!median || sampleSize < 3 || price <= 1) {
       insights.set(Number(listing.id), unknownMarketInsight());
       continue;
     }
@@ -796,7 +859,7 @@ function buildMarketInsights(listings = []) {
     insights.set(Number(listing.id), {
       rating,
       median_price: median,
-      sample_size: prices.length,
+      sample_size: sampleSize,
       price_delta_percent: delta
     });
   }
@@ -834,13 +897,6 @@ function buildDuplicateGroups(listings = []) {
   return groups;
 }
 
-function marketScoreAdjustment(insight) {
-  if (insight.rating === "great") return 5;
-  if (insight.rating === "suspicious_low") return -4;
-  if (insight.rating === "overpriced") return -8;
-  return 0;
-}
-
 function marketKeys(listing) {
   const category = normalizeText(listing.category || "electronics");
   const tokens = titleTokens(listing.title).slice(0, 4);
@@ -857,7 +913,7 @@ function duplicateKeys(listing) {
   const keys = [];
   if (listing.carousell_id) keys.push(`id:${listing.carousell_id}`);
   if (title && seller) keys.push(`seller:${seller}:${title}:${priceBand}`);
-  for (const image of (listing.image_urls || []).slice(0, 2)) {
+  for (const image of (listing.image_urls || []).filter((url) => !isBadImageUrl(url)).slice(0, 2)) {
     if (image) keys.push(`img:${normalizeText(image).slice(-80)}`);
   }
   return keys;
@@ -903,7 +959,7 @@ function clampScore(value) {
 function proxiedListingImages(listing) {
   return (Array.isArray(listing.image_urls) ? listing.image_urls : [])
     .filter(Boolean)
-    .filter((url) => !/\/profiles?\//i.test(url))
+    .filter((url) => !isBadImageUrl(url))
     .map((url) => proxiedImageUrl(url));
 }
 
@@ -967,63 +1023,6 @@ function normalizeDigestTime(value) {
   const text = String(value || "08:00").trim();
   const match = text.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
   return match ? `${match[1].padStart(2, "0")}:${match[2]}` : "08:00";
-}
-
-function applyTrainingOverrides(classification, label, prediction, model) {
-  const rating = String(label?.user_rating || "");
-  const polarity = labelPolarity(rating);
-
-  if (polarity === "positive") {
-    return {
-      ...classification,
-      post_type: "WTS",
-      is_filtered: false,
-      spam_score: 0,
-      reasons: ["User trained as good", ...classification.reasons]
-    };
-  }
-
-  if (rating === "spam" || rating === "bad_pricer") {
-    return {
-      ...classification,
-      post_type: rating === "spam" ? "SPAM" : "BAD_PRICER",
-      is_filtered: true,
-      spam_score: 100,
-      reasons: [`User trained as ${rating.replace("_", " ")}`, ...classification.reasons]
-    };
-  }
-
-  if (rating === "bad_deal") {
-    return {
-      ...classification,
-      post_type: "BAD_DEAL",
-      is_filtered: false,
-      spam_score: 0,
-      reasons: ["User trained as bad deal", ...classification.reasons]
-    };
-  }
-
-  if (rating === "skip") {
-    return {
-      ...classification,
-      post_type: "LEARNED_SKIP",
-      is_filtered: true,
-      spam_score: Math.max(classification.spam_score, 75),
-      reasons: ["User trained as skip", ...classification.reasons]
-    };
-  }
-
-  if (!classification.is_filtered && model?.example_count >= 5 && prediction.preference_score <= 18 && prediction.confidence >= 0.25) {
-    return {
-      ...classification,
-      post_type: "LEARNED_SKIP",
-      is_filtered: true,
-      spam_score: 70,
-      reasons: [`Learned low preference (${prediction.preference_score}/100)`, ...prediction.reasons, ...classification.reasons]
-    };
-  }
-
-  return classification;
 }
 
 async function recordSearch(query, mode) {
@@ -1257,7 +1256,13 @@ async function handleSearchAlerts({ additions, priceDrops, query, options }) {
   const state = await getState();
   const threshold = Number(state.config.dealThreshold || 70);
   const watch = options.watch || null;
-  const addedBuilt = buildListings({ ...state, listings: additions }, query, { includeFiltered: false });
+  const additionIds = new Set(additions.map((item) => Number(item.id)));
+  const additionsById = new Map(additions.map((item) => [Number(item.id), item]));
+  const fullListings = state.listings.map((item) => additionsById.get(Number(item.id)) || item);
+  const knownIds = new Set(fullListings.map((item) => Number(item.id)));
+  for (const item of additions) if (!knownIds.has(Number(item.id))) fullListings.push(item);
+  const addedBuilt = buildListings({ ...state, listings: fullListings }, query, { includeFiltered: false })
+    .filter((item) => additionIds.has(Number(item.id)));
   const targets = listPriceTargets(state.config);
 
   for (const listing of addedBuilt) {
@@ -1289,7 +1294,8 @@ async function handleSearchAlerts({ additions, priceDrops, query, options }) {
   }
 
   for (const drop of priceDrops) {
-    const builtDrop = buildListings({ ...state, listings: [drop.listing] }, query, { includeFiltered: false })[0] || drop.listing;
+    const builtDrop = buildPriceDropListing(state, drop, query);
+    if (!builtDrop) continue;
     const gate = evaluateLearnedAlertGate(builtDrop, state.trainingModel, { allowLowPreference: true });
     if (!gate.allowed) continue;
     for (const target of matchingPriceTargets(builtDrop, targets)) {
@@ -1304,7 +1310,7 @@ async function handleSearchAlerts({ additions, priceDrops, query, options }) {
         }));
       }
     }
-    await emitAlert(listingAlertPayload(drop.listing, {
+    await emitAlert(listingAlertPayload(builtDrop, {
       type: "price_drop",
       message: `${formatMoney(drop.oldPrice)} -> ${formatMoney(drop.newPrice)} from ${query}`,
       watch_id: watch?.id || null,
@@ -1315,6 +1321,14 @@ async function handleSearchAlerts({ additions, priceDrops, query, options }) {
   }
 }
 
+export function buildPriceDropListing(state, drop, query = "") {
+  const changedListings = (state.listings || []).map((item) => Number(item.id) === Number(drop.listing.id)
+    ? { ...item, ...drop.listing, current_price: drop.newPrice }
+    : item);
+  return buildListings({ ...state, listings: changedListings }, query, { includeFiltered: false })
+    .find((item) => Number(item.id) === Number(drop.listing.id)) || null;
+}
+
 function listingAlertPayload(listing, extra = {}) {
   const score = listing.score || {};
   return {
@@ -1322,9 +1336,25 @@ function listingAlertPayload(listing, extra = {}) {
     title: listing.title,
     message: extra.message || `${formatMoney(listing.current_price)} | score ${score.deal_score || "n/a"} | ${listing.location || "location not listed"}`,
     listing_id: listing.id,
+    duplicate_group_id: listing.duplicate_group_id || null,
     listing_url: listing.carousell_url,
     price: listing.current_price,
     score: score.deal_score,
+    buying_eligible: Boolean(score.valuation?.buying_eligible && listing.market_insight?.risk_level !== "high" && !listing.classification?.is_filtered),
+    resale_eligible: Boolean(score.valuation?.resale?.eligible && listing.market_insight?.risk_level !== "high" && !listing.classification?.is_filtered),
+    comparable_range: score.valuation?.comparable_range || null,
+    comparable_count: score.valuation?.comparable_count || 0,
+    asking_price_estimate: score.valuation?.asking_price_estimate ?? null,
+    independent_seller_count: score.valuation?.independent_seller_count || 0,
+    oldest_comparable_days: score.valuation?.oldest_comparable_days ?? null,
+    value_savings_ratio: score.valuation?.buying_savings_ratio ?? null,
+    valuation_confidence: score.valuation?.confidence || "none",
+    risk_flags: [...new Set([...(score.valuation?.risk_flags || []), ...(listing.market_insight?.risk_level === "high" ? ["high_listing_risk"] : []), ...(listing.classification?.is_filtered ? ["classification_filtered"] : [])])],
+    risk_level: listing.market_insight?.risk_level || "unknown",
+    details_sufficient: !(score.valuation?.risk_flags || []).includes("insufficient_details"),
+    estimated_resale_profit: score.valuation?.resale?.estimated_profit ?? null,
+    estimated_resale_asking_price: score.valuation?.resale?.estimated_asking_price ?? null,
+    estimated_resale_return: score.valuation?.resale?.return_on_total_cost ?? null,
     score_breakdown: score.deal_score ? `price ${score.price_score}/100, preference ${score.training_preference ?? score.preference_score}/100` : "",
     location: listing.location || "location not listed",
     seller_name: listing.seller_name || "",
@@ -1356,13 +1386,23 @@ async function emitAlert(alert) {
 function shouldSuppressAlert(alert) {
   const key = alert.alert_key || alertKey(alert);
   const existing = getAlerts({ limit: 1000 });
+  if (alert.type === "price_drop") {
+    const sameListingDrops = existing.filter((item) => (Number(item.listing_id) === Number(alert.listing_id) || (alert.duplicate_group_id && item.duplicate_group_id === alert.duplicate_group_id)) && item.type === "price_drop");
+    const currentPrice = Number(alert.price || 0);
+    if (sameListingDrops.some((item) => Number(item.price || 0) === currentPrice && (item.sent_at || item.delivery_status === "queued"))) return true;
+    const lastDelivered = sameListingDrops.filter((item) => item.sent_at && !item.error).sort((a, b) => new Date(b.sent_at).getTime() - new Date(a.sent_at).getTime())[0];
+    if (lastDelivered) {
+      const previousPrice = Number(lastDelivered.price || 0);
+      if (!shouldRealertPriceDrop(previousPrice, currentPrice)) return true;
+      return false;
+    }
+  }
   return existing.some((item) => {
-    if (!item.sent_at || item.error) return false;
+    if ((!item.sent_at && item.delivery_status !== "queued") || item.error) return false;
     if ((item.alert_key || alertKey(item)) === key) return true;
     if (alert.type === "price_drop") return false;
-    return Number(item.listing_id || 0) === Number(alert.listing_id || -1)
-      && String(item.type || "") === String(alert.type || "")
-      && String(item.watch_id || "") === String(alert.watch_id || "");
+    return (Number(item.listing_id || 0) === Number(alert.listing_id || -1) || Boolean(alert.duplicate_group_id && item.duplicate_group_id === alert.duplicate_group_id))
+      && String(item.type || "") === String(alert.type || "");
   });
 }
 
@@ -1624,12 +1664,13 @@ function listPriceTargets(config = {}) {
 async function upsertPriceTarget(input = {}) {
   const config = await readJson("config");
   const targets = listPriceTargets(config);
-  const incoming = normalizePriceTarget(input);
+  const existing = targets.find((target) => String(target.id) === String(input.id));
+  validateInputLengths(input, existing || {});
+  const incoming = normalizePriceTarget({ ...existing, ...input });
   if (!incoming.query || Number(incoming.target_price || 0) <= 0) {
     throw new Error("query and target_price are required");
   }
   const id = incoming.id || `pt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-  const existing = targets.find((target) => String(target.id) === String(id));
   const nextTarget = {
     ...(existing || {}),
     ...incoming,
@@ -1788,29 +1829,11 @@ function mergeListingDetails(existing, incoming) {
   };
 }
 
-function calculateMarketMedians(listings) {
-  const grouped = {};
-  for (const listing of listings) {
-    const category = listing.category || "electronics";
-    const price = Number(listing.current_price || 0);
-    if (price <= 1 || price >= 100000) continue;
-    grouped[category] ||= [];
-    grouped[category].push(price);
-  }
-
-  return Object.fromEntries(
-    Object.entries(grouped).map(([category, prices]) => {
-      const sorted = prices.sort((a, b) => a - b);
-      return [category, sorted[Math.floor(sorted.length / 2)]];
-    })
-  );
-}
-
 function formatMoney(value) {
   return `S$${Number(value || 0).toLocaleString()}`;
 }
 
-async function serveStatic(urlPath, response) {
+async function serveStatic(urlPath, request, response) {
   const safePath = urlPath === "/" ? "/index.html" : urlPath;
   const filePath = path.join(publicDir, safePath);
   const relativePath = path.relative(publicDir, filePath);
@@ -1828,8 +1851,27 @@ async function serveStatic(urlPath, response) {
     }
     throw error;
   }
-  response.writeHead(200, { "content-type": contentType(filePath) });
-  response.end(content);
+  const type = contentType(filePath);
+  const headers = { "content-type": type, "cache-control": /\.[a-f0-9]{8,}\./i.test(filePath) ? "public, max-age=31536000, immutable" : "no-cache" };
+  const acceptsGzip = /\bgzip\b/.test(String(request.headers["accept-encoding"] || ""));
+  if (acceptsGzip) {
+    try {
+      const compressed = await readFile(`${filePath}.gz`);
+      response.writeHead(200, { ...headers, "content-encoding": "gzip", vary: "Accept-Encoding", "content-length": compressed.length });
+      response.end(compressed);
+      return;
+    } catch {}
+  }
+  if (acceptsGzip && content.length > 512 && /javascript|css|html|json/.test(type)) {
+    const compressed = gzipSync(content);
+    headers["content-encoding"] = "gzip";
+    headers.vary = "Accept-Encoding";
+    response.writeHead(200, { ...headers, "content-length": compressed.length });
+    response.end(compressed);
+  } else {
+    response.writeHead(200, { ...headers, "content-length": content.length });
+    response.end(content);
+  }
 }
 
 async function readBody(request) {
@@ -1840,8 +1882,16 @@ async function readBody(request) {
 }
 
 function sendJson(response, status, value) {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(value));
+  const body = Buffer.from(JSON.stringify(value));
+  const headers = { "content-type": "application/json", "cache-control": "private, no-store" };
+  if (body.length > 1024 && /\bgzip\b/.test(String(response.req?.headers?.["accept-encoding"] || ""))) {
+    const compressed = gzipSync(body);
+    response.writeHead(status, { ...headers, "content-encoding": "gzip", vary: "Accept-Encoding", "content-length": compressed.length });
+    response.end(compressed);
+    return;
+  }
+  response.writeHead(status, { ...headers, "content-length": body.length });
+  response.end(body);
 }
 
 function sendText(response, status, value) {

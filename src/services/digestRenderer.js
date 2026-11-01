@@ -40,6 +40,11 @@ function renderDeal(deal) {
     ...(deal.riskReasons || []).map((reason) => `Risk: ${reason}`)
   ].slice(0, 5).map((reason) => `<li>${escapeHtml(reason)}</li>`).join("");
   const riskBadge = renderRiskBadge(deal.riskLevel, deal.riskScore);
+  const valuation = deal.valuation || {};
+  const range = valuation.comparable_range;
+  const evidence = range
+    ? `<p style="margin:10px 0 0;color:#465066;">Asking-price estimate ${formatMoney(valuation.asking_price_estimate)} · range ${formatMoney(range.low)}–${formatMoney(range.high)} · ${valuation.comparable_count} listings / ${valuation.independent_seller_count} sellers · ${escapeHtml(valuation.confidence)} confidence. Oldest evidence ${valuation.oldest_comparable_days ?? "unknown"} days.</p><p style="margin:4px 0 0;color:#465066;">Estimated resale asking price ${formatMoney(valuation.resale?.estimated_asking_price)} · estimated profit ${formatMoney(valuation.resale?.estimated_profit)} · estimated return ${valuation.resale?.return_on_total_cost == null ? "—" : `${Math.round(Number(valuation.resale.return_on_total_cost) * 100)}%`}. Asking-price estimate, not confirmed sale price.${(valuation.risk_flags || []).length ? ` Risks: ${escapeHtml(valuation.risk_flags.join(", "))}.` : ""}</p>`
+    : "";
   return `
     <article style="background:#fff;border:1px solid #dfe5ef;border-radius:8px;margin:0 0 12px;padding:16px;">
       <div style="display:flex;gap:12px;align-items:flex-start;justify-content:space-between;">
@@ -53,6 +58,7 @@ function renderDeal(deal) {
         Final <strong>${deal.finalScore ?? deal.score}</strong> · Deal ${deal.dealScore ?? deal.components?.price ?? 0} · Risk ${deal.riskScore ?? 0}
         ${riskBadge}
       </p>
+      ${evidence}
       ${reasons ? `<ul style="margin:10px 0 0;padding-left:20px;color:#465066;">${reasons}</ul>` : ""}
     </article>
   `;
@@ -65,6 +71,7 @@ function renderTextDigest({ sections = [], generatedAt = new Date() } = {}) {
     for (const deal of section.deals) {
       const listing = deal.listing;
       lines.push(`- ${listing.title} | ${formatMoney(listing.current_price)} | final ${deal.finalScore ?? deal.score} | deal ${deal.dealScore ?? 0} | risk ${deal.riskScore ?? 0}`);
+      if (deal.valuation?.comparable_range) lines.push(`  Asking-price estimate ${formatMoney(deal.valuation.asking_price_estimate)} | range ${formatMoney(deal.valuation.comparable_range.low)}-${formatMoney(deal.valuation.comparable_range.high)} | ${deal.valuation.comparable_count} listings / ${deal.valuation.independent_seller_count} sellers | estimated resale profit ${formatMoney(deal.valuation.resale?.estimated_profit)} (asking-price estimate)`);
       if (listing.carousell_url) lines.push(`  ${listing.carousell_url}`);
     }
     lines.push("");

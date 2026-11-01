@@ -1,4 +1,6 @@
 import { extractModelFamilies, labelTrainingEffect, normalizeRefinedRating } from "./relevanceClassifier.js";
+import { applyScopedDuplicateInfo } from "./duplicateGroups.js";
+import { getDuplicateOverrides } from "./batchFeatures.js";
 
 const STOP_WORDS = new Set([
   "the",
@@ -17,12 +19,59 @@ const STOP_WORDS = new Set([
 ]);
 
 export function trainModel(listings, labels) {
+  const groupedListings = applyScopedDuplicateInfo(listings, { overrides: getDuplicateOverrides() });
+  const model = trainModelCore(groupedListings, labels);
+  const listingById = new Map(groupedListings.map((listing) => [Number(listing.id), listing]));
+  const groups = new Map();
+  for (const label of labels) {
+    if (!labelTrainingEffect(label.refined_rating || label.user_rating || label.rating).polarity) continue;
+    const listing = listingById.get(Number(label.listing_id));
+    if (!listing) continue;
+    const group = String(listing.duplicate_group_id || listing.carousell_id || listing.id);
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(label);
+  }
+  const groupKeys = [...groups.keys()].sort();
+  const heldoutGroups = new Set(groupKeys.filter((_, index) => index % 5 === 0));
+  const heldout = groupKeys.filter((group) => heldoutGroups.has(group)).flatMap((group) => groups.get(group));
+  if (heldout.length < 5 || groupKeys.length < 10) return { ...model, held_out_quality: { status: "insufficient_evidence", sample_count: heldout.length } };
+  const trainingLabels = labels.filter((label) => {
+    const listing = listingById.get(Number(label.listing_id));
+    const group = String(listing?.duplicate_group_id || listing?.carousell_id || listing?.id || "");
+    return !heldoutGroups.has(group);
+  });
+  const heldoutModel = trainModelCore(groupedListings, trainingLabels);
+  let correct = 0;
+  let truePositive = 0;
+  let predictedPositive = 0;
+  let actualPositive = 0;
+  for (const label of heldout) {
+    const listing = listingById.get(Number(label.listing_id));
+    if (!listing) continue;
+    const actual = labelTrainingEffect(label.refined_rating || label.user_rating || label.rating).polarity > 0;
+    const predicted = predictPreference(listing, heldoutModel).preference_score >= 50;
+    if (actual === predicted) correct += 1;
+    if (actual) actualPositive += 1;
+    if (predicted) predictedPositive += 1;
+    if (actual && predicted) truePositive += 1;
+  }
+  const count = heldout.length;
+  return { ...model, held_out_quality: {
+    status: "preference_evaluated", target: "user_preference", sample_count: count, accuracy: Number((correct / count).toFixed(3)),
+    precision: predictedPositive ? Number((truePositive / predictedPositive).toFixed(3)) : null,
+    recall: actualPositive ? Number((truePositive / actualPositive).toFixed(3)) : null,
+    grouping: "duplicate_groups"
+  } };
+}
+
+function trainModelCore(listings, labels) {
   const listingById = new Map(listings.map((listing) => [Number(listing.id), listing]));
   const tokenStats = {};
   const sellerStats = {};
   const categoryStats = {};
   const modelStats = {};
   const issueStats = {};
+  const priceFeedback = {};
   const labelCounts = {};
   const dealStats = {
     bad_deal_count: 0,
@@ -45,6 +94,20 @@ export function trainModel(listings, labels) {
     const userRating = normalizeRefinedRating(label.refined_rating || label.user_rating || label.rating);
     const effect = labelTrainingEffect(userRating);
     labelCounts[userRating] = (labelCounts[userRating] || 0) + 1;
+    if (userRating === "overpriced" || userRating === "bad_deal") {
+      const ratio = Number(label.price_snapshot) > 0 && Number(label.valuation_snapshot?.asking_price_estimate) > 0
+        ? Number(label.price_snapshot) / Number(label.valuation_snapshot.asking_price_estimate) : null;
+      const keys = label.product_snapshot?.product_keys || [];
+      if (ratio >= 0.8 && keys.length && label.valuation_snapshot?.supported !== false) for (const key of keys) {
+        priceFeedback[key] ||= { count: 0, ratios: [] };
+        priceFeedback[key].count += 1;
+        priceFeedback[key].ratios.push(ratio);
+      }
+      if (userRating === "overpriced") {
+        neutral += 1;
+        continue;
+      }
+    }
     if (!effect.polarity) {
       neutral += 1;
       continue;
@@ -104,6 +167,8 @@ export function trainModel(listings, labels) {
     category_weights: calculateTokenWeights(categoryStats),
     model_weights: calculateTokenWeights(modelStats),
     issue_weights: calculateTokenWeights(issueStats),
+    price_feedback: Object.fromEntries(Object.entries(priceFeedback).map(([key, value]) => [key, { count: value.count, mean_price_ratio: Number((value.ratios.reduce((a, b) => a + b, 0) / value.ratios.length).toFixed(3)) }])),
+    latest_feedback_at: labels.reduce((latest, label) => !latest || String(label.timestamp || "") > latest ? label.timestamp : latest, null),
     seller_stats: sellerStats,
     category_stats: categoryStats,
     model_stats: modelStats,
@@ -192,6 +257,27 @@ export function labelPolarity(rating) {
   if (effect.polarity > 0) return "positive";
   if (effect.polarity < 0) return "negative";
   return "neutral";
+}
+
+export function applyTrainingOverrides(classification, label, prediction, model) {
+  const rating = String(label?.user_rating || "");
+  const polarity = labelPolarity(rating);
+  if (polarity === "positive") {
+    return { ...classification, post_type: "WTS", is_filtered: false, spam_score: 0, reasons: ["User trained as good", ...classification.reasons] };
+  }
+  if (rating === "spam" || rating === "bad_pricer") {
+    return { ...classification, post_type: rating === "spam" ? "SPAM" : "BAD_PRICER", is_filtered: true, spam_score: 100, reasons: [`User trained as ${rating.replace("_", " ")}`, ...classification.reasons] };
+  }
+  if (rating === "bad_deal") {
+    return { ...classification, post_type: "BAD_DEAL", is_filtered: false, spam_score: 0, reasons: ["User trained as bad deal", ...classification.reasons] };
+  }
+  if (rating === "skip") {
+    return { ...classification, post_type: "LEARNED_SKIP", is_filtered: true, spam_score: Math.max(classification.spam_score, 75), reasons: ["User trained as skip", ...classification.reasons] };
+  }
+  if (!classification.is_filtered && model?.example_count >= 5 && prediction.preference_score <= 18 && prediction.confidence >= 0.25) {
+    return { ...classification, post_type: "LEARNED_SKIP", is_filtered: true, spam_score: 70, reasons: [`Learned low preference (${prediction.preference_score}/100)`, ...prediction.reasons, ...classification.reasons] };
+  }
+  return classification;
 }
 
 function tokenizeListing(listing) {
