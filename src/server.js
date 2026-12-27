@@ -686,7 +686,6 @@ function buildListings(state, query = "", options = {}) {
   const labelsByListing = new Map((state.labels || []).map((label) => [Number(label.listing_id), label]));
   const priceHistories = getPriceHistories((state.listings || []).map((listing) => listing.id));
   const groupedListings = applyScopedDuplicateInfo(state.listings || [], { overrides: getDuplicateOverrides() });
-  const groupedById = new Map(groupedListings.map((item) => [Number(item.id), item]));
   const valuations = buildValuationIndex(groupedListings, {
     resaleCosts: state.config?.valuation?.resaleCosts ?? 10,
     minProfit: state.config?.valuation?.minProfit ?? 30,
@@ -1527,8 +1526,8 @@ async function telegramStatusMessage(state) {
   const telegram = config.telegram || {};
   const alertSettings = telegramAlertSettings(config);
   const priceTargets = listPriceTargets(config);
-  const deals = buildListings(state, "", { includeFiltered: false }).filter((listing) => listing.score?.is_deal);
   const cleanListings = buildListings(state, "", { includeFiltered: false });
+  const deals = cleanListings.filter((listing) => listing.score?.is_deal);
   const benchmark = buildSearchAccuracyBenchmark(state.listings, state.labels);
   const alertFeedback = state.trainingModel?.alert_feedback || {};
 

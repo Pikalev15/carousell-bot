@@ -80,6 +80,8 @@ test("serves core and roadmap API endpoints", async () => {
     const alertsAfterLinkedNotification = await getJson(`${base}/api/alerts`);
     const config = await getJson(`${base}/api/config`);
     const telegramStatus = await handleTelegramCommand("/status");
+    const visible = await getJson(`${base}/api/listings`);
+    assert.ok(telegramStatus.includes(`clean visible: ${visible.length}, deal candidates: ${visible.filter((item) => item.score?.is_deal).length}`));
     const telegramGpuRanked = rankTelegramSearchResults([
       {
         id: 900,
