@@ -7,6 +7,10 @@ on:
       - main
       - fix/listing-data-quality
 
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   node-test:
     runs-on: ubuntu-latest
@@ -24,4 +28,6 @@ jobs:
         run: npm ci
 
       - name: Run tests
+        env:
+          CAROUSELL_DB_PATH: ":memory:"
         run: npm test
