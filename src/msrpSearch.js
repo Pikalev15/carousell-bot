@@ -1,18 +1,17 @@
 import { parseMoney } from "./currency.js";
+import { dismissConsent, withBrowserPage, waitForDetailOutcome } from "./browserSession.js";
+import { withBrowserSlot } from "./browserLimiter.js";
 
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
 const BLOCKED_PRICE_CONTEXT = /\b(?:carousell|used|second hand|preowned|pre-owned|deposit|delivery|shipping|coupon|monthly|installment)\b/i;
 
 export async function lookupMsrpFromGoogle(title, options = {}) {
   const query = buildMsrpQuery(title);
   const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(query)}&hl=en-SG&gl=sg`;
-  const { page, browser } = await newBrowserPage(options);
-
-  try {
+  const data = await withBrowserSlot(() => withBrowserPage({ ...options, blockResources: options.blockResources !== false }, async (page) => {
     await page.goto(searchUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-    await page.waitForLoadState("networkidle", { timeout: 10000 }).catch(() => {});
-    const data = await page.evaluate(() => {
+    await waitForDetailOutcome(page, { timeout: 10000 });
+    await dismissConsent(page);
+    return page.evaluate(() => {
       const bodyText = document.body.innerText || "";
       const links = [...document.querySelectorAll("a")]
         .map((anchor) => ({
@@ -22,20 +21,18 @@ export async function lookupMsrpFromGoogle(title, options = {}) {
         .filter((link) => link.text && /^https?:\/\//i.test(link.href));
       return { bodyText, links };
     });
-    const estimate = estimateMsrp(data.bodyText, data.links);
-    return {
-      title,
-      query,
-      url: searchUrl,
-      msrp: estimate.msrp,
-      currency: "SGD",
-      source: estimate.source,
-      evidence: estimate.evidence,
-      candidates: estimate.candidates
-    };
-  } finally {
-    await browser.close();
-  }
+  }));
+  const estimate = estimateMsrp(data.bodyText, data.links);
+  return {
+    title,
+    query,
+    url: searchUrl,
+    msrp: estimate.msrp,
+    currency: "SGD",
+    source: estimate.source,
+    evidence: estimate.evidence,
+    candidates: estimate.candidates
+  };
 }
 
 export function estimateMsrp(bodyText, links = []) {
@@ -76,24 +73,4 @@ function extractPriceCandidates(text) {
 
 function buildMsrpQuery(title) {
   return `${String(title || "").replace(/\s+/g, " ").trim()} MSRP price Singapore`;
-}
-
-async function newBrowserPage() {
-  let chromium;
-  try {
-    ({ chromium } = await import("playwright"));
-  } catch {
-    throw new Error("playwright is not installed. Run npm install.");
-  }
-
-  const browser = await chromium.launch({
-    headless: true,
-    args: ["--disable-blink-features=AutomationControlled", "--no-sandbox"]
-  });
-  const page = await browser.newPage({
-    locale: "en-SG",
-    timezoneId: "Asia/Singapore",
-    userAgent: USER_AGENT
-  });
-  return { browser, page };
 }

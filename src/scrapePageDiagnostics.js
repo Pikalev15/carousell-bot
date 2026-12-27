@@ -1,28 +1,62 @@
 import { SCRAPE_STATUSES } from "./scrapeResult.js";
 
-const CHALLENGE_PATTERNS = [
+const CHALLENGE_STRONG_PATTERNS = [
   /captcha/i,
   /security\s+check/i,
-  /unusual\s+traffic/i,
-  /verify\s+(?:you|yourself|that\s+you)/i,
-  /access\s+denied/i,
-  /blocked/i,
-  /robot/i,
-  /automated\s+(?:traffic|requests)/i,
+  /unusual\s+(?:traffic|activity)/i,
+  /verify\s+(?:you|yourself|that\s+you|you(?:'re| are)\s+human|to\s+continue)/i,
+  /access\s+(?:to\s+this\s+page\s+)?(?:has\s+been\s+)?denied/i,
+  /you\s+(?:have\s+been|are)\s+blocked/i,
+  /automated\s+(?:traffic|requests|activity)/i,
   /cloudflare/i,
-  /checking\s+your\s+browser/i,
-  /too\s+many\s+requests/i
+  /checking\s+(?:your\s+browser|if\s+the\s+site\s+connection\s+is\s+secure)/i,
+  /too\s+many\s+requests/i,
+  /just\s+a\s+moment/i,
+  /press\s*(?:&|and)\s*hold/i,
+  /hold\s+to\s+(?:verify|continue|confirm)/i,
+  /hcaptcha|recaptcha|turnstile|perimeterx|px-captcha|datadome|kasada|incapsula|imperva/i,
+  /human\s+verification/i,
+  /suspicious\s+(?:activity|traffic|requests?)/i,
+  /request\s+(?:blocked|rejected)/i,
+  /rate\s+limit(?:ed)?/i,
+  /bot\s+(?:detection|protection|check)/i,
+  /enable\s+javascript\s+and\s+cookies/i,
+  /ddos\s+(?:protection|guard)/i,
+  /challenge\s+(?:required|failed|detected)/i,
+  /please\s+try\s+again\s+later/i
 ];
 
-const CONSENT_PATTERNS = [
-  /accept\s+(?:all\s+)?cookies/i,
-  /cookie\s+(?:settings|preferences|policy)/i,
-  /privacy\s+(?:settings|preferences)/i,
-  /consent/i,
-  /log\s*in\s+to\s+continue/i,
-  /sign\s*up\s+to\s+continue/i,
-  /continue\s+with\s+(?:google|facebook|apple|email)/i
+const CHALLENGE_WEAK_PATTERNS = [
+  /blocked/i,
+  /robot/i
 ];
+
+const LOGIN_INTERSTITIAL_PATTERNS = [
+  /log\s*in\s+to\s+continue/i,
+  /sign\s*in\s+to\s+continue/i,
+  /sign\s*up\s+to\s+continue/i,
+  /continue\s+with\s+(?:google|facebook|apple|email)/i,
+  /create\s+(?:an\s+)?account\s+to\s+continue/i
+];
+
+const CONSENT_BANNER_PATTERNS = [
+  /accept\s+(?:all\s+)?cookies/i,
+  /allow\s+(?:all\s+)?cookies/i,
+  /we\s+use\s+cookies/i,
+  /cookie\s+(?:settings|preferences|policy|banner|notice|consent)/i,
+  /manage\s+(?:cookies|preferences|consent)/i,
+  /privacy\s+(?:settings|preferences|consent)/i,
+  /consent/i,
+  /by\s+continuing.*(?:agree|accept)/i,
+  /agree\s+to\s+(?:our\s+)?(?:terms|privacy|cookies)/i
+];
+
+export const CHALLENGE_PATTERN_SOURCE = CHALLENGE_STRONG_PATTERNS.map((pattern) => pattern.source).join("|");
+export const CHALLENGE_WEAK_PATTERN_SOURCE = CHALLENGE_WEAK_PATTERNS.map((pattern) => pattern.source).join("|");
+export const LOGIN_INTERSTITIAL_PATTERN_SOURCE = LOGIN_INTERSTITIAL_PATTERNS.map((pattern) => pattern.source).join("|");
+
+const CHALLENGE_HTML_MARKER_PATTERN = /id=["'](?:challenge-form|px-captcha|cf-chl-widget)[^"']*["']|cf_chl_opt|incapsula-incident/i;
+const AUTH_URL_PATTERN = /\/login|\/signup|\/signin|\/users\/sign|\/auth\/|\/oauth|\/account\/login/i;
 
 const VALID_ZERO_PATTERNS = [
   /no\s+(?:results|listings|items)\s+(?:found|yet)?/i,
@@ -64,21 +98,41 @@ export function buildPageSnapshot(input = {}) {
     next_data_found: resolvedNextDataFound,
     expected_search_structure: expectedSearchStructure,
     redirected_away_from_search: detectSearchRedirect(requestedUrl, finalUrl),
-    suspiciously_empty: isSuspiciouslyEmpty({ html, bodyText }) && !expectedSearchStructure && !validZeroResultHint && !resolvedNextDataFound,
-    valid_zero_result_hint: validZeroResultHint
+    suspiciously_empty: isSuspiciouslyEmpty({ html, bodyText }) && !(anchorsFound > 0) && !expectedSearchStructure && !validZeroResultHint && !resolvedNextDataFound,
+    valid_zero_result_hint: validZeroResultHint,
+    challenge_frame: Boolean(input.challenge_frame ?? input.challengeFrame ?? input.challenge_marker ?? input.challengeMarker),
+    challenge_marker: Boolean(input.challenge_marker ?? input.challengeMarker ?? CHALLENGE_HTML_MARKER_PATTERN.test(html)),
+    http_status: nullableCount(input.http_status ?? input.httpStatus)
   };
 }
 
 export function detectChallengePage(snapshot = {}) {
+  const httpStatus = Number(snapshot.http_status || 0);
+  if ([403, 429].includes(httpStatus)) return true;
+  if (snapshot.challenge_frame || snapshot.challenge_marker) return true;
   const text = snapshotText(snapshot);
-  return CHALLENGE_PATTERNS.some((pattern) => pattern.test(text));
+  if (CHALLENGE_STRONG_PATTERNS.some((pattern) => pattern.test(text))) return true;
+  if (!CHALLENGE_WEAK_PATTERNS.some((pattern) => pattern.test(text))) return false;
+  const anchors = nullableCount(snapshot.anchors_found);
+  if (anchors !== null && anchors > 0) return false;
+  if (snapshot.valid_zero_result_hint) return false;
+  if (snapshot.next_data_found === true && snapshot.expected_search_structure) return false;
+  return true;
 }
 
 export function detectConsentPage(snapshot = {}) {
-  const text = snapshotText(snapshot);
   const finalUrl = String(snapshot.final_url || "");
-  if (/\/login|\/signup|\/users\/sign/i.test(finalUrl)) return true;
-  return CONSENT_PATTERNS.some((pattern) => pattern.test(text));
+  if (AUTH_URL_PATTERN.test(finalUrl)) return true;
+  if ([401, 407].includes(Number(snapshot.http_status || 0))) return true;
+  const text = snapshotText(snapshot);
+  if (LOGIN_INTERSTITIAL_PATTERNS.some((pattern) => pattern.test(text))) return true;
+  if (!CONSENT_BANNER_PATTERNS.some((pattern) => pattern.test(text))) return false;
+
+  const anchors = nullableCount(snapshot.anchors_found);
+  if (anchors !== null && anchors > 0) return false;
+  if (snapshot.valid_zero_result_hint) return false;
+  if (snapshot.next_data_found === true && snapshot.expected_search_structure) return false;
+  return true;
 }
 
 export function detectLayoutChange(snapshot = {}) {
@@ -116,6 +170,8 @@ export function classifyScrapeStatus(snapshot = {}, listings = [], error = null)
   if (validation.challenge_detected) return SCRAPE_STATUSES.BLOCKED;
   if (validation.consent_page_detected) return SCRAPE_STATUSES.BLOCKED;
   if (error && !validation.valid) return classifyScrapeError(error);
+  const httpStatus = Number(snapshot.http_status || 0);
+  if (httpStatus >= 500 && !validation.valid) return SCRAPE_STATUSES.NETWORK_ERROR;
   if (validation.layout_changed) return SCRAPE_STATUSES.LAYOUT_CHANGED;
   if (!validation.valid) return SCRAPE_STATUSES.LAYOUT_CHANGED;
   if (count === 0) return SCRAPE_STATUSES.ZERO_RESULTS;
@@ -125,8 +181,8 @@ export function classifyScrapeStatus(snapshot = {}, listings = [], error = null)
 export function classifyScrapeError(error) {
   const text = String(error?.message || error || "").toLowerCase();
   if (/timeout|timed out|navigation timeout/.test(text)) return SCRAPE_STATUSES.TIMEOUT;
-  if (/net::|network|econn|enotfound|socket|dns|fetch failed|connection|tls|ssl/.test(text)) return SCRAPE_STATUSES.NETWORK_ERROR;
-  if (/captcha|challenge|blocked|unusual traffic|access denied|verify|security check/.test(text)) return SCRAPE_STATUSES.BLOCKED;
+  if (/net::|network|econn|enotfound|socket|dns|fetch failed|connection|tls|ssl|http\s*5\d\d|status\s*5\d\d/.test(text)) return SCRAPE_STATUSES.NETWORK_ERROR;
+  if (/captcha|challenge|blocked|unusual traffic|access denied|verify|security check|http\s*(?:401|403|429)|too many requests/.test(text)) return SCRAPE_STATUSES.BLOCKED;
   return SCRAPE_STATUSES.FAILED;
 }
 
@@ -157,7 +213,20 @@ function htmlHasNextData(html) {
 }
 
 function hasExpectedSearchStructure({ html = "", bodyText = "" } = {}) {
-  const text = `${stripTags(html).slice(0, 5000)}\n${bodyText}`;
+  if (SEARCH_STRUCTURE_PATTERNS.some((pattern) => pattern.test(bodyText)) ||
+      VALID_ZERO_PATTERNS.some((pattern) => pattern.test(bodyText))) return true;
+  // Stop after 5,000 visible characters. A script or style counts as one space.
+  const tags = /<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]*>/gi;
+  let prefix = "";
+  let start = 0;
+  while (prefix.length < 5000) {
+    const match = tags.exec(html);
+    prefix += html.slice(start, Math.min(match?.index ?? html.length, start + 5000 - prefix.length));
+    if (!match || prefix.length >= 5000) break;
+    prefix += " ";
+    start = tags.lastIndex;
+  }
+  const text = `${prefix}\n${bodyText}`;
   return SEARCH_STRUCTURE_PATTERNS.some((pattern) => pattern.test(text)) || VALID_ZERO_PATTERNS.some((pattern) => pattern.test(text));
 }
 
@@ -187,8 +256,4 @@ function isSuspiciouslyEmpty({ html = "", bodyText = "" } = {}) {
   const length = String(html || "").length;
   const textLength = compactText(bodyText).length;
   return length > 0 && length < 1200 && textLength < 80;
-}
-
-function stripTags(value) {
-  return String(value || "").replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]*>/g, " ");
 }

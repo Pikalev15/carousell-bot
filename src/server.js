@@ -34,6 +34,7 @@ import {
   getWatchedSearches,
   markAlertsRead,
   readJson,
+  readListingSnapshot,
   updateWatchedSearchRun,
   upsertListing,
   upsertWatchedSearch,
@@ -79,7 +80,7 @@ const plusRuntime = installPlusRuntime({
 const handleTelegramCommand = plusRuntime.handleTelegramCommand;
 let started = false;
 
-export { server, dailyDigest, buildListings, buildDuplicateGroups, buildMarketInsights, handleTelegramCommand, rankTelegramSearchResults, runWatchedSearch, shouldSuppressAlert, evaluateLearnedAlertGate };
+export { server, dailyDigest, buildListings, buildDuplicateGroups, buildMarketInsights, handleTelegramCommand, rankTelegramSearchResults, runWatchedSearch, shouldSuppressAlert, evaluateLearnedAlertGate, evaluateListingAlertGate, listingAlertPayload };
 
 export function startServer() {
   if (started) return server;
@@ -191,7 +192,7 @@ async function handleApi(request, response, url) {
   }
 
   if (request.method === "GET" && url.pathname === "/api/listings") {
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     const listings = buildListings(state, url.searchParams.get("q"), {
       minPrice: url.searchParams.get("min_price"),
       maxPrice: url.searchParams.get("max_price"),
@@ -210,7 +211,7 @@ async function handleApi(request, response, url) {
       return;
     }
     const id = Number(url.pathname.split("/").pop());
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     const listing = buildListings(state, "", { includeFiltered: true }).find((item) => item.id === id);
     if (!listing) {
       sendJson(response, 404, { error: "Listing not found" });
@@ -222,7 +223,7 @@ async function handleApi(request, response, url) {
 
   if (request.method === "POST" && url.pathname.match(/^\/api\/listings\/\d+\/refresh-details$/)) {
     const id = Number(url.pathname.split("/")[3]);
-    const listings = await readJson("listings");
+    const listings = await readListingSnapshot();
     const index = listings.findIndex((item) => Number(item.id) === id);
     if (index < 0) {
       sendJson(response, 404, { error: "Listing not found" });
@@ -236,14 +237,14 @@ async function handleApi(request, response, url) {
     };
     upsertListing(listings[index]);
 
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     const listing = buildListings(state, "", { includeFiltered: true }).find((item) => item.id === id);
     sendJson(response, 200, listing);
     return;
   }
 
   if (request.method === "GET" && url.pathname === "/api/deals") {
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     const deals = buildListings(state)
       .filter((listing) => !listing.classification.is_filtered)
       .filter((listing) => listing.score.is_deal);
@@ -265,7 +266,7 @@ async function handleApi(request, response, url) {
     await recordSearch(query, mode);
     const webSearch = mode !== "local" ? await searchAndStoreWebResults(parsedQuery.search_text, mode, { alert: true, sourceQuery: query }) : null;
 
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     sendJson(response, 200, {
       query,
       mode,
@@ -372,7 +373,7 @@ async function handleApi(request, response, url) {
 
   if (request.method === "GET" && url.pathname.match(/^\/api\/sellers\/[^/]+\/reputation$/)) {
     const sellerId = decodeURIComponent(url.pathname.split("/")[3]);
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     sendJson(response, 200, sellerReputation(sellerId, state.trainingModel));
     return;
   }
@@ -449,7 +450,7 @@ async function handleApi(request, response, url) {
   }
 
   if (request.method === "GET" && url.pathname === "/api/training/benchmark") {
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     sendJson(response, 200, buildSearchAccuracyBenchmark(state.listings, state.labels));
     return;
   }
@@ -516,7 +517,7 @@ async function handleApi(request, response, url) {
   }
 
   if (request.method === "GET" && url.pathname === "/api/scheduler") {
-    sendJson(response, 200, scheduler.status((await getState()).config));
+    sendJson(response, 200, scheduler.status(await readJson("config")));
     return;
   }
 
@@ -549,7 +550,7 @@ async function handleApi(request, response, url) {
       sendJson(response, 400, { error: "Preset name and at least one term are required" });
       return;
     }
-    const next = { ...config, categoryPresets: { ...(config.categoryPresets || {}), [name]: terms } };
+    const next = { ...config, categoryPresets: { ...config.categoryPresets, [name]: terms } };
     await writeJson("config", next);
     sendJson(response, 200, next.categoryPresets);
     return;
@@ -586,7 +587,7 @@ async function handleApi(request, response, url) {
   }
 
   if (request.method === "GET" && url.pathname === "/api/filters/stats") {
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     const classifications = state.listings.map((listing) => classifyListing(listing, state.filters, state.sellers, state.config));
     sendJson(response, 200, {
       total_listings: state.listings.length,
@@ -603,7 +604,7 @@ async function handleApi(request, response, url) {
 }
 
 async function systemHealthSnapshot() {
-  const state = await getState();
+  const state = await getState({ readonlyListings: true });
   const db = getDatabase();
   const alerts = getAlerts({ limit: 300 });
   const watches = await getWatchedSearches();
@@ -648,7 +649,7 @@ async function systemHealthSnapshot() {
 }
 
 async function searchDiagnosticsSnapshot() {
-  const state = await getState();
+  const state = await getState({ readonlyListings: true });
   const activity = getActivity(120);
   const watches = await getWatchedSearches();
   const scrapeEvents = activity.filter((item) => /search|scrape|hydrate|scheduler|price_drop|notification/i.test(`${item.type || ""} ${item.title || ""}`));
@@ -686,7 +687,6 @@ function buildListings(state, query = "", options = {}) {
   const labelsByListing = new Map((state.labels || []).map((label) => [Number(label.listing_id), label]));
   const priceHistories = getPriceHistories((state.listings || []).map((listing) => listing.id));
   const groupedListings = applyScopedDuplicateInfo(state.listings || [], { overrides: getDuplicateOverrides() });
-  const groupedById = new Map(groupedListings.map((item) => [Number(item.id), item]));
   const valuations = buildValuationIndex(groupedListings, {
     resaleCosts: state.config?.valuation?.resaleCosts ?? 10,
     minProfit: state.config?.valuation?.minProfit ?? 30,
@@ -716,6 +716,9 @@ function buildListings(state, query = "", options = {}) {
       const classification = applyTrainingOverrides(classifyListing(normalizedListing, state.filters, state.sellers, state.config), explicitLabel, prediction, state.trainingModel);
       const valuation = valuations.forListing(normalizedListing);
       const duplicateInfo = duplicateGroups.get(Number(normalizedListing.id)) || singleDuplicateInfo(normalizedListing);
+      normalizedListing.duplicate_group_id = duplicateInfo.duplicate_group_id;
+      normalizedListing.duplicate_count = duplicateInfo.duplicate_count;
+      normalizedListing.duplicate_role = duplicateInfo.duplicate_role;
       const marketMedian = valuation.supported ? valuation.asking_price_estimate : 0;
       const currentPrice = Number(normalizedListing.current_price || 0);
       const listingRisk = scoreListingRisk(normalizedListing, {
@@ -748,9 +751,10 @@ function buildListings(state, query = "", options = {}) {
         score.risk_reasons = listingRisk.riskReasons;
         score.valuation = valuation;
         score.buying_eligible = valuation.buying_eligible;
-        score.is_deal = !classification.is_filtered && listingRisk.riskLevel !== "high" && valuation.risk_flags.length === 0 && (valuationEnabled
-          ? valuation.buying_eligible && Number(score.confidence_score || 0) >= 50 && Number(score.penalty || 0) < 35
-          : Boolean(score.is_deal));
+        score.is_deal = !classification.is_filtered && listingRisk.riskLevel !== "high" && valuation.risk_flags.length === 0 &&
+          Boolean(score.is_deal) &&
+          !String(score.risk_flags || []).includes("duplicate_repost") &&
+          (valuationEnabled ? valuation.buying_eligible : true);
         score.explanation = buildScoreExplanation(score, classification, prediction, marketInsight);
       }
       return {
@@ -791,9 +795,16 @@ function buildScoreExplanation(score, classification, prediction, marketInsight)
     preference: Number(score.training_preference ?? score.preference_score ?? 0),
     detail: Number(score.detail_score || 0),
     penalty: Number(score.penalty || 0),
-    market: Number(score.market_adjustment || 0)
+    market: Number(score.market_adjustment || 0),
+    condition: Number(score.condition_score ?? 0),
+    image: Number(score.image_score ?? 0),
+    economics: Number(score.economics_score ?? 0),
+    confidence: Number(score.confidence_score ?? 0),
+    market_confidence: Number(score.market_confidence_score ?? 0)
   };
+  const riskFlags = [...new Set([...(score.risk_flags || []), ...(marketInsight.risk_reasons || [])])];
   const reasons = [
+    ...(score.reasons || []).slice(0, 4),
     ...(classification.reasons || []),
     ...(prediction.reasons || []),
     marketInsight.rating !== "unknown" ? `Market comps: ${marketInsight.rating.replaceAll("_", " ")}` : ""
@@ -802,17 +813,30 @@ function buildScoreExplanation(score, classification, prediction, marketInsight)
     summary: explanationSummary(score, marketInsight),
     price_vs_median: score.price_vs_median ?? marketInsight.price_delta_percent,
     components,
+    breakdown: score.breakdown || null,
     classification_reasons: classification.reasons || [],
     training_reasons: prediction.reasons || [],
-    reasons,
+    valuation_reasons: score.reasons || [],
+    risk_flags: riskFlags,
+    market_reference: {
+      median: score.market_reference_median ?? marketInsight.median_price ?? null,
+      source: score.market_reference_source || marketInsight.comparable_tier || "none",
+      tier: score.market_evidence_tier || marketInsight.comparable_tier || "none",
+      confidence: Number(score.market_confidence_score ?? marketInsight.confidence_score ?? 0)
+    },
+    reasons: [...new Set(reasons)].slice(0, 8),
     estimated_negotiation_price: score.estimated_negotiation_price || null
   };
 }
 
 function explanationSummary(score, marketInsight) {
   const parts = [`price ${score.price_score}/100`, `seller ${score.seller_score}/100`, `age ${score.age_score}/100`];
+  if (score.economics_score !== undefined) parts.push(`economics ${score.economics_score}/100`);
+  if (score.confidence_score !== undefined) parts.push(`confidence ${score.confidence_score}/100`);
   if (Number(score.market_adjustment || 0) !== 0) parts.push(`market ${score.market_adjustment > 0 ? "+" : ""}${score.market_adjustment}`);
   if (marketInsight.rating !== "unknown") parts.push(`${marketInsight.rating.replaceAll("_", " ")} vs ${marketInsight.sample_size} comps`);
+  else if (Number(marketInsight.comparable_count || 0) > 0) parts.push(`low-confidence market (${marketInsight.comparable_count} comps)`);
+  else parts.push("no reliable market reference");
   return parts.join(", ");
 }
 
@@ -952,10 +976,6 @@ function singleDuplicateInfo(listing) {
   return { duplicate_group_id: `single-${listing.id}`, duplicate_count: 1, duplicate_role: "primary" };
 }
 
-function clampScore(value) {
-  return Math.max(0, Math.min(100, Math.round(value)));
-}
-
 function proxiedListingImages(listing) {
   return (Array.isArray(listing.image_urls) ? listing.image_urls : [])
     .filter(Boolean)
@@ -983,7 +1003,7 @@ function getListingAgeHours(listing) {
 }
 
 async function retrainPreferenceModel() {
-  const [listings, labels] = await Promise.all([readJson("listings"), readJson("labels")]);
+  const [listings, labels] = await Promise.all([readListingSnapshot(), readJson("labels")]);
   const model = trainModel(listings, labels);
   await writeJson("trainingModel", model);
   return model;
@@ -1042,7 +1062,7 @@ async function searchAndStoreWebResults(query, mode, options = {}) {
   try {
     const sourceQuery = String(options.sourceQuery || query || "").trim();
     const webSearch = await searchCarousell(query, { limit: "all", anchorLimit: mode === "more" ? 500 : 240, hydrateDetails: false });
-    const listings = await readJson("listings");
+    const listings = await readListingSnapshot();
     const existing = new Map(listings.map((listing, index) => [listing.carousell_id, { listing, index }]));
     const additions = [];
     const hydrationCandidates = [];
@@ -1111,7 +1131,7 @@ async function runWatchedSearch(watch) {
   for (const term of terms) {
     const result = await searchAndStoreWebResults(term, "web", { watch, alert: true, categoryQuery: watch.query, awaitHydration: true });
     results.push(result);
-    for (const listing of await readJson("listings")) {
+    for (const listing of await readListingSnapshot()) {
       if (seen.has(listing.carousell_id)) continue;
       seen.add(listing.carousell_id);
     }
@@ -1185,7 +1205,7 @@ async function runHydrationJob(job, items, context = {}) {
   job.status = "running";
   const hydrated = await hydrateCarousellListings(items, { concurrency: 4, jitterMs: 500 });
   const byId = new Map(hydrated.map((listing) => [Number(listing.id), listing]));
-  const listings = await readJson("listings");
+  const listings = await readListingSnapshot();
   const additions = [];
   const priceDrops = [...(context.initialPriceDrops || [])];
   let updated = 0;
@@ -1253,7 +1273,7 @@ function watchTerms(watch, config = {}) {
 }
 
 async function handleSearchAlerts({ additions, priceDrops, query, options }) {
-  const state = await getState();
+  const state = await getState({ readonlyListings: true });
   const threshold = Number(state.config.dealThreshold || 70);
   const watch = options.watch || null;
   const additionIds = new Set(additions.map((item) => Number(item.id)));
@@ -1281,6 +1301,8 @@ async function handleSearchAlerts({ additions, priceDrops, query, options }) {
         reason: `Price target hit: ${target.query} under ${formatMoney(target.target_price)}`
       }));
     }
+    const alertState = evaluateListingAlertGate(listing, state.config, watch);
+    if (!alertState.allowed) continue;
     if (Number(listing.score?.deal_score || 0) < threshold) continue;
     if (watch?.price_ceiling && Number(listing.current_price || 0) > Number(watch.price_ceiling)) continue;
     if (getListingAgeHours(listing) > 48) continue;
@@ -1296,6 +1318,8 @@ async function handleSearchAlerts({ additions, priceDrops, query, options }) {
   for (const drop of priceDrops) {
     const builtDrop = buildPriceDropListing(state, drop, query);
     if (!builtDrop) continue;
+    if (builtDrop.market_insight?.risk_level === "high" || builtDrop.score?.risk_level === "high") continue;
+    if (Number(builtDrop.duplicate_count || 1) > 1 && builtDrop.duplicate_role === "secondary") continue;
     const gate = evaluateLearnedAlertGate(builtDrop, state.trainingModel, { allowLowPreference: true });
     if (!gate.allowed) continue;
     for (const target of matchingPriceTargets(builtDrop, targets)) {
@@ -1329,8 +1353,33 @@ export function buildPriceDropListing(state, drop, query = "") {
     .find((item) => Number(item.id) === Number(drop.listing.id)) || null;
 }
 
+function evaluateListingAlertGate(listing = {}, config = {}, watch = null) {
+  const score = listing.score || {};
+  const valuation = score.valuation || listing.market_insight || {};
+  const riskLevel = listing.market_insight?.risk_level || score.risk_level || "unknown";
+  const valuationEnabled = config?.valuation?.mode !== "shadow";
+  const eligible = Boolean(valuation.buying_eligible || valuation.resale?.eligible);
+  const riskFlags = new Set([...(valuation.risk_flags || []), ...(score.risk_flags || [])]);
+  const criticalRisk = ["accessory_or_upgrade_part", "service_or_incompatible_bundle", "invalid_or_placeholder_price", "wtb_or_service_language", "too_far_below_market_verify", "deposit_requested", "duplicate_repost"];
+  if (watch?.price_ceiling && Number(listing.current_price || 0) > Number(watch.price_ceiling)) return { allowed: false, reason: "above_watch_ceiling" };
+  if (!score.is_deal) return { allowed: false, reason: "not_a_deal" };
+  if (listing.classification?.is_filtered) return { allowed: false, reason: "classification_filtered" };
+  if (riskLevel === "high") return { allowed: false, reason: "high_risk" };
+  if (criticalRisk.some((flag) => riskFlags.has(flag))) return { allowed: false, reason: "critical_risk_flag" };
+  if (Number(listing.duplicate_count || 1) > 1 && listing.duplicate_role === "secondary") return { allowed: false, reason: "secondary_duplicate" };
+  if (Number(score.confidence_score || 0) < 50 || Number(score.market_confidence_score || 0) < 40) return { allowed: false, reason: "low_confidence" };
+  if (valuationEnabled && !eligible) return { allowed: false, reason: "not_value_eligible" };
+  return { allowed: true, eligible };
+}
+
 function listingAlertPayload(listing, extra = {}) {
   const score = listing.score || {};
+  const riskFlags = [...new Set([
+    ...(score.valuation?.risk_flags || []),
+    ...(listing.market_insight?.risk_level === "high" ? ["high_listing_risk"] : []),
+    ...(listing.classification?.is_filtered ? ["classification_filtered"] : []),
+    ...(Number(listing.duplicate_count || 1) > 1 && listing.duplicate_role === "secondary" ? ["duplicate_repost"] : [])
+  ])];
   return {
     ...extra,
     title: listing.title,
@@ -1340,6 +1389,10 @@ function listingAlertPayload(listing, extra = {}) {
     listing_url: listing.carousell_url,
     price: listing.current_price,
     score: score.deal_score,
+    is_deal: Boolean(score.is_deal),
+    confidence_score: score.confidence_score ?? null,
+    market_confidence_score: score.market_confidence_score ?? listing.market_insight?.confidence_score ?? null,
+    economics_score: score.economics_score ?? null,
     buying_eligible: Boolean(score.valuation?.buying_eligible && listing.market_insight?.risk_level !== "high" && !listing.classification?.is_filtered),
     resale_eligible: Boolean(score.valuation?.resale?.eligible && listing.market_insight?.risk_level !== "high" && !listing.classification?.is_filtered),
     comparable_range: score.valuation?.comparable_range || null,
@@ -1349,13 +1402,14 @@ function listingAlertPayload(listing, extra = {}) {
     oldest_comparable_days: score.valuation?.oldest_comparable_days ?? null,
     value_savings_ratio: score.valuation?.buying_savings_ratio ?? null,
     valuation_confidence: score.valuation?.confidence || "none",
-    risk_flags: [...new Set([...(score.valuation?.risk_flags || []), ...(listing.market_insight?.risk_level === "high" ? ["high_listing_risk"] : []), ...(listing.classification?.is_filtered ? ["classification_filtered"] : [])])],
+    valuation_confidence_score: score.valuation?.confidence_score ?? null,
+    risk_flags: riskFlags,
     risk_level: listing.market_insight?.risk_level || "unknown",
     details_sufficient: !(score.valuation?.risk_flags || []).includes("insufficient_details"),
     estimated_resale_profit: score.valuation?.resale?.estimated_profit ?? null,
     estimated_resale_asking_price: score.valuation?.resale?.estimated_asking_price ?? null,
     estimated_resale_return: score.valuation?.resale?.return_on_total_cost ?? null,
-    score_breakdown: score.deal_score ? `price ${score.price_score}/100, preference ${score.training_preference ?? score.preference_score}/100` : "",
+    score_breakdown: score.deal_score ? `price ${score.price_score}/100, economics ${score.economics_score ?? "n/a"}/100, confidence ${score.confidence_score ?? "n/a"}/100, preference ${score.training_preference ?? score.preference_score}/100` : "",
     location: listing.location || "location not listed",
     seller_name: listing.seller_name || "",
     seller_rating: listing.seller_rating || 0,
@@ -1439,7 +1493,7 @@ async function handleCoreTelegramCommand(text) {
     if (!parsedQuery.search_text) return "Search needs at least one positive term.";
     await recordSearch(args, "telegram");
     const result = await searchAndStoreWebResults(parsedQuery.search_text, "web", { alert: false, sourceQuery: args });
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     const listings = rankTelegramSearchResults(buildListings(state, args, { includeFiltered: false, minPrice: 1 }), args).slice(0, 5);
     return [`Search: ${args}`, `Added ${result.added}, updated ${result.updated}. Hydration job ${result.job?.id || "none"}.`, formatListingLines(listings)].filter(Boolean).join("\n");
   }
@@ -1479,18 +1533,18 @@ async function handleCoreTelegramCommand(text) {
   }
 
   if (command === "/targets") {
-    const targets = listPriceTargets((await getState()).config);
+    const targets = listPriceTargets(await readJson("config"));
     return targets.length
       ? ["Price targets:", ...targets.slice(0, 12).map((target) => `- ${target.active ? "on" : "paused"} ${target.query} under ${formatMoney(target.target_price)}`)].join("\n")
       : "No price targets yet. Use /target gpu under 300.";
   }
 
   if (command === "/status") {
-    return telegramStatusMessage(await getState());
+    return telegramStatusMessage(await getState({ readonlyListings: true }));
   }
 
   if (command === "/deals") {
-    const state = await getState();
+    const state = await getState({ readonlyListings: true });
     const deals = buildListings(state, "", { includeFiltered: false }).filter((listing) => listing.score?.is_deal).slice(0, 5);
     return deals.length ? `Top deals:\n${formatListingLines(deals)}` : "No deal candidates right now.";
   }
@@ -1672,7 +1726,7 @@ async function upsertPriceTarget(input = {}) {
   }
   const id = incoming.id || `pt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const nextTarget = {
-    ...(existing || {}),
+    ...existing,
     ...incoming,
     id,
     active: input.active === undefined ? existing?.active ?? true : Boolean(input.active),
@@ -1723,7 +1777,7 @@ function categoryPresetFromConfig(value, config = {}) {
 async function handleTelegramCallback(callback) {
   const listingId = Number(callback.listingId || 0);
   if (!listingId) return "Listing not found";
-  const listings = await readJson("listings");
+  const listings = await readListingSnapshot();
   const listing = listings.find((item) => Number(item.id) === listingId);
   if (!listing) return "Listing not found";
 

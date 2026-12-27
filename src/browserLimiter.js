@@ -1,4 +1,5 @@
-const LIMIT = 4;
+const configuredLimit = Number(process.env.CAROUSELL_BROWSER_CONCURRENCY);
+const LIMIT = Number.isFinite(configuredLimit) && configuredLimit >= 1 ? Math.min(12, Math.round(configuredLimit)) : 4;
 let active = 0;
 const queue = [];
 

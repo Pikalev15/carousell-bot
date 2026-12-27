@@ -1,3 +1,19 @@
+import { isBadImageUrl } from "./listingDataQuality.js";
+import { inferPreciseCategory } from "./relevanceClassifier.js";
+import {
+  clampNumber,
+  clampScore,
+  compactFreshnessScore,
+  conditionQualityScore,
+  marketEvidenceConfidence,
+  mentionsRequiredDeposit,
+  normalizeCondition,
+  sellerTrustScore,
+  shrinkScore,
+  smoothPriceScore,
+  valuationEconomicsScore
+} from "./scoringMath.js";
+
 export const POST_TYPES = {
   WTS: "WTS",
   WTB: "WTB",
@@ -10,15 +26,7 @@ export const POST_TYPES = {
   UNKNOWN: "UNKNOWN"
 };
 
-const conditionScore = {
-  new: 100,
-  like_new: 85,
-  good: 60,
-  fair: 30,
-  unknown: 50
-};
-
-const PLACEHOLDER_PRICES = new Set([0, 1, 8, 88, 888, 8888, 9999, 12345, 99999]);
+const PLACEHOLDER_PRICES = new Set([0, 1, 8, 12, 88, 111, 123, 888, 8888, 9999, 12345, 99999]);
 const WTB_SERVICE_PATTERN = /\b(?:wtb|want(?:ing)? to buy|looking to buy|looking for|lf\b|anyone selling|anyone got|we buy|i buy|buying all|buyback|buy back|cashout|trade[\s-]?in|sell(?:ing)? your|send me what you have|pm me if selling|dm me if selling|quote only|repair service|servicing|diagnostic|data recovery|installation service|upgrade service|cleaning service|custom build service|pm for quote)\b/i;
 const LOOKING_FOR_PATTERN = /\b(?:searching for|does anyone have|can anyone recommend|recommend me|where to buy|where can i find)\b/i;
 const OFF_PLATFORM_SPAM_PATTERN = /\b(?:telegram only|whatsapp only|wa only|paynow first|deposit first|reservation fee|reserve fee|contact me on telegram|contact me on whatsapp)\b/i;
@@ -27,7 +35,9 @@ const ACCESSORY_ONLY_PATTERN = /\b(?:panel|front panel|side panel|glass panel|wo
 const FULL_PRODUCT_PATTERN = /\b(?:full case|complete case|whole case|case included|full build|complete build|working pc|whole set)\b/i;
 const BUNDLE_PATTERN = /\b(?:bundle|full build|whole set|all for|combo|assorted|mixed parts|parts lot|pc parts)\b/i;
 const CORE_PART_PATTERN = /\b(?:gpu|graphics card|rtx|gtx|radeon|rx\s?\d{3,4}|cpu|processor|ryzen|core i[3579]|motherboard|mobo|ram|ddr[345]|ssd|nvme|psu|power supply|case|chassis|cooler|aio|fan)\b/i;
-const PROFILE_IMAGE_PATTERN = /\b(?:profiles?|avatar|user[-_]?icon|profile[-_]?pic|profile[-_]?photo|seller|pfp)\b/i;
+const NO_NEGO_PATTERN = /\b(?:no nego|no negotiation|fixed price|price fixed|firm price|firm|no lowball|lowballers ignored)\b/i;
+const DAMAGED_PATTERN = /\b(?:repair|faulty|spoilt|not working|for parts|issue|defect|missing|cracked|broken)\b/i;
+const PREORDER_PATTERN = /\b(?:preorder|pre-order|top up|trade only|swap only)\b/i;
 
 export function classifyListing(listing, filters, sellerBlacklist, config) {
   const text = `${listing.title || ""} ${listing.description || ""}`.toLowerCase();
@@ -80,39 +90,98 @@ export function classifyListing(listing, filters, sellerBlacklist, config) {
   return result(POST_TYPES.WTS, false, 0, reasons);
 }
 
-export function scoreDeal(listing, config) {
+export function scoreDeal(listing, config = {}) {
   const price = Number(listing.current_price || 0);
-  const median = referenceMedian(listing, config);
-  const priceRatio = median > 0 ? price / median : 1;
-  const marketConfidence = marketConfidenceScore(listing, median);
+  const reference = resolveMarketReference(listing, config);
+  const median = reference.median;
+  const marketConfidence = reference.confidence;
+  const priceRatio = median > 0 && price > 0 ? price / median : null;
   const accessory = isAccessoryListing(listing);
   const bundle = isBundleListing(listing);
   const productImageScore = imageQualityScore(listing);
-  const priceScore = computePriceScore(priceRatio, marketConfidence, accessory, bundle, price);
-  const sellerScore = computeSellerScore(listing);
+  const rawPriceScore = priceRatio ? smoothPriceScore(priceRatio) : null;
+  let priceScore = 32;
+  if (rawPriceScore !== null && marketConfidence > 0) {
+    // Category configuration is only a coarse prior with no live evidence;
+    // keep its price score close to neutral so it cannot inflate unknown markets.
+    const shrinkFloor = reference.source === "category_config" ? 0.12 : 0.3;
+    priceScore = shrinkScore(rawPriceScore, marketConfidence, 50, shrinkFloor);
+  }
+  if (accessory) priceScore = Math.min(priceScore, 62);
+  if (bundle) priceScore = Math.min(priceScore, 72);
+  if (price <= 15 && !bundle) priceScore = Math.min(priceScore, 55);
+  priceScore = clampNumber(priceScore, 0, 100);
+
+  const conditionScoreValue = conditionQualityScore(listing.condition);
+  const sellerTrust = sellerTrustScore({
+    rating: listing.seller_rating,
+    reviewCount: firstFinite(listing.seller_review_count, listing.review_count, listing.seller_reviews, listing.reviews_count, listing.feedback_count),
+    hasProfile: Boolean(listing.seller_url || listing.seller_id || listing.seller_name)
+  });
+  const sellerScore = sellerTrust.score;
   const ageHours = getListingAgeHours(listing);
-  const ageScore = Math.max(0, Math.min(100, 100 - ageHours * 1.1));
+  const ageScore = compactFreshnessScore(ageHours);
   const preference = Number(listing.training?.preference_score ?? 50);
-  const preferenceScore = Math.max(0, Math.min(100, preference));
+  const preferenceScore = clampNumber(preference, 0, 100);
   const detailScore = getDetailScore(listing, productImageScore);
-  const condition = conditionScore[listing.condition] || 50;
+  const valuation = listing.valuation && typeof listing.valuation === "object"
+    ? listing.valuation
+    : listing.market_insight && typeof listing.market_insight === "object"
+      ? listing.market_insight
+      : null;
+  const economics = valuationEconomicsScore({ price, valuation, marketConfidence });
+  const economicsScore = economics.score;
   const confidence = computeConfidence(listing, { median, productImageScore, detailScore, marketConfidence });
-  const riskPenalty = getDealPenalty(listing, { median, priceRatio, accessory, bundle, productImageScore, confidence });
+  const riskPenalty = getDealPenalty(listing, { median, priceRatio, accessory, bundle, productImageScore, confidence, marketConfidence });
   const badDealPenalty = preferenceScore < 35 ? (35 - preferenceScore) * 0.75 : 0;
 
+  const weights = {
+    price: 0.38,
+    condition: 0.1,
+    seller: 0.08,
+    age: 0.06,
+    preference: 0.1,
+    detail: 0.08,
+    image: 0.06,
+    economics: 0.14
+  };
   const baseScore =
-    priceScore * 0.34 +
-    condition * 0.1 +
-    sellerScore * 0.08 +
-    ageScore * 0.08 +
-    preferenceScore * 0.18 +
-    detailScore * 0.14 +
-    productImageScore * 0.08;
+    priceScore * weights.price +
+    conditionScoreValue * weights.condition +
+    sellerScore * weights.seller +
+    ageScore * weights.age +
+    preferenceScore * weights.preference +
+    detailScore * weights.detail +
+    productImageScore * weights.image +
+    economicsScore * weights.economics;
+  const confidenceAdjustment = confidence >= 70 ? 2 : confidence >= 55 ? 0 : confidence >= 40 ? -4 : -9;
+  const score = clampScore(baseScore + confidenceAdjustment - badDealPenalty - riskPenalty);
+  const estimatedNegotiationPrice = estimateNegotiationPrice(listing, price, ageHours, median);
+  const suspiciousLow = Boolean(median > 0 && priceRatio !== null && priceRatio < 0.4 && !bundle);
+  const reliableMarket = median > 0 && marketConfidence >= 40;
+  const isDeal = score >= Number(config.dealThreshold || 70) &&
+    confidence >= 50 &&
+    riskPenalty < 35 &&
+    !accessory &&
+    productImageScore >= 45 &&
+    reliableMarket &&
+    (!suspiciousLow || confidence >= 65);
 
-  const confidenceAdjustment = confidence >= 75 ? 4 : confidence >= 58 ? 0 : confidence >= 42 ? -7 : -14;
-  const score = Math.round(Math.max(0, Math.min(100, baseScore + confidenceAdjustment - badDealPenalty - riskPenalty)));
-  const estimatedNegotiationPrice = Math.round(price * (ageHours > 336 ? 0.88 : 0.92));
-  const isDeal = score >= (config.dealThreshold || 70) && confidence >= 50 && riskPenalty < 35;
+  const riskFlags = scoreRiskFlags(listing, { accessory, bundle, productImageScore, confidence, median, priceRatio, marketConfidence, suspiciousLow });
+  const reasons = buildDealReasons({
+    reference,
+    price,
+    median,
+    priceRatio,
+    accessory,
+    bundle,
+    productImageScore,
+    confidence,
+    marketConfidence,
+    economics,
+    sellerReasons: sellerTrust.reasons,
+    riskFlags
+  });
 
   return {
     deal_score: score,
@@ -123,60 +192,163 @@ export function scoreDeal(listing, config) {
     preference_score: Math.round(preferenceScore),
     detail_score: Math.round(detailScore),
     image_score: Math.round(productImageScore),
+    condition_score: Math.round(conditionScoreValue),
+    economics_score: Math.round(economicsScore),
     confidence_score: Math.round(confidence),
+    market_confidence_score: Math.round(marketConfidence),
+    market_reference_median: median > 0 ? median : null,
+    market_reference_source: reference.source,
+    market_evidence_tier: reference.tier || "none",
     penalty: Math.round(badDealPenalty + riskPenalty),
     estimated_negotiation_price: estimatedNegotiationPrice,
-    price_vs_median: median > 0 ? Math.round(((price - median) / median) * 100) : null,
-    trend_direction: median > 0 && price < median * 0.98 ? "down" : median > 0 && price > median * 1.02 ? "up" : "flat",
-    risk_flags: scoreRiskFlags(listing, { accessory, bundle, productImageScore, confidence, median, priceRatio })
+    price_vs_median: median > 0 && price > 0 ? Math.round(((price - median) / median) * 100) : null,
+    trend_direction: median > 0 && priceRatio !== null && priceRatio < 0.98 ? "down" : median > 0 && priceRatio !== null && priceRatio > 1.02 ? "up" : "flat",
+    risk_flags: riskFlags,
+    reasons,
+    breakdown: {
+      weights,
+      components: {
+        price: Math.round(priceScore),
+        condition: Math.round(conditionScoreValue),
+        seller: Math.round(sellerScore),
+        age: Math.round(ageScore),
+        preference: Math.round(preferenceScore),
+        detail: Math.round(detailScore),
+        image: Math.round(productImageScore),
+        economics: Math.round(economicsScore)
+      },
+      base_score: Math.round(baseScore),
+      confidence_adjustment: confidenceAdjustment,
+      bad_deal_penalty: Math.round(badDealPenalty),
+      risk_penalty: Math.round(riskPenalty),
+      final_score: score
+    }
   };
 }
 
-function referenceMedian(listing, config) {
-  return Number(Number(listing.market_median) > 0 ? listing.market_median : 0);
-}
+function resolveMarketReference(listing, config = {}) {
+  const insight = listing.market_insight && typeof listing.market_insight === "object" ? listing.market_insight : null;
+  const valuation = listing.valuation && typeof listing.valuation === "object"
+    ? listing.valuation
+    : insight;
+  const positive = (value) => {
+    const number = Number(value);
+    return Number.isFinite(number) && number > 0 ? number : 0;
+  };
+  const metadata = insight || valuation || null;
+  let median = 0;
+  let source = "none";
+  let tier = "none";
+  let sampleSize = 0;
+  let sellerCount = 0;
+  let oldestDays = null;
+  let spreadRatio = null;
+  let supported = false;
 
-function computePriceScore(priceRatio, marketConfidence, accessory, bundle, price) {
-  if (!Number.isFinite(priceRatio) || priceRatio <= 0 || price <= 0) return 25;
-  let score;
-  if (priceRatio <= 0.35) score = 96;
-  else if (priceRatio <= 0.5) score = 90;
-  else if (priceRatio <= 0.65) score = 82;
-  else if (priceRatio <= 0.8) score = 70;
-  else if (priceRatio <= 1) score = 55;
-  else if (priceRatio <= 1.18) score = 38;
-  else score = 18;
+  if (positive(listing.market_median) > 0) {
+    median = positive(listing.market_median);
+    source = "market_median";
+  } else if (positive(valuation?.asking_price_estimate) > 0) {
+    median = positive(valuation.asking_price_estimate);
+    source = "valuation";
+  } else if (positive(listing.market_reference_median) > 0) {
+    median = positive(listing.market_reference_median);
+    source = "market_reference_median";
+  } else {
+    const context = listing.market_category_context;
+    const contextObject = context && typeof context === "object" ? context : null;
+    const contextMedian = positive(contextObject ? contextObject.median ?? contextObject.median_price ?? contextObject.price_median : context);
+    if (contextMedian > 0) {
+      median = contextMedian;
+      source = "market_category_context";
+      tier = "category";
+      sampleSize = positiveFinite(firstFinite(contextObject?.sample_size, contextObject?.sampleSize)) ?? 3;
+      sellerCount = positiveFinite(firstFinite(contextObject?.independent_seller_count, contextObject?.seller_count)) ?? 1;
+      oldestDays = finiteNumber(firstFinite(contextObject?.oldest_comparable_days, contextObject?.oldestDays));
+      spreadRatio = finiteNumber(firstFinite(contextObject?.spread_ratio, contextObject?.spreadRatio));
+    } else {
+      const rawKey = normalizeCategoryKey(listing.category || "general");
+      const inferredKey = normalizeCategoryKey(inferPreciseCategory(listing, rawKey));
+      // Use a configured category prior only for the matching precise or raw
+      // category. A broad "electronics" fallback would misprice unrelated items.
+      const configured = positive(config?.categoryMedians?.[inferredKey]) ||
+        (inferredKey !== rawKey ? positive(config?.categoryMedians?.[rawKey]) : 0);
+      if (configured > 0) {
+        median = configured;
+        source = "category_config";
+        tier = "category";
+        sampleSize = 2;
+        sellerCount = 1;
+      }
+    }
+  }
 
-  if (marketConfidence < 45) score = score * 0.72 + 12;
-  if (accessory) score = Math.min(score, 62);
-  if (bundle) score = Math.min(score, 72);
-  if (price <= 15 && !bundle) score = Math.min(score, 55);
-  return Math.max(0, Math.min(100, score));
-}
+  if (median > 0) {
+    const metaSample = positiveFinite(firstFinite(metadata?.comparable_count, metadata?.sample_size, metadata?.sampleSize));
+    const metaSeller = positiveFinite(firstFinite(metadata?.independent_seller_count, metadata?.seller_count, metadata?.sellerCount));
+    const metaOldest = finiteNumber(firstFinite(metadata?.oldest_comparable_days, metadata?.oldestDays));
+    const metaSpread = finiteNumber(firstFinite(metadata?.spread_ratio, metadata?.spreadRatio));
+    if (metaSample !== null) sampleSize = metaSample;
+    if (metaSeller !== null) sellerCount = metaSeller;
+    if (metaOldest !== null) oldestDays = metaOldest;
+    if (metaSpread !== null) spreadRatio = metaSpread;
+    if (spreadRatio === null && metadata?.comparable_range && median > 0) {
+      const low = Number(metadata.comparable_range.low);
+      const high = Number(metadata.comparable_range.high);
+      if (Number.isFinite(low) && Number.isFinite(high) && high >= low) {
+        spreadRatio = Math.max(0, (high - low) / (2 * median));
+      }
+    }
+    supported = Boolean(metadata?.supported);
+    const metadataTier = metadata?.comparable_tier || metadata?.tier;
+    if (metadataTier && metadataTier !== "none") tier = metadataTier;
+    else if (supported) tier = "product";
+    else if (source === "market_category_context" || source === "category_config") tier = "category";
+    else if (sampleSize > 0) tier = "cohort";
+    else tier = source === "market_median" ? "product" : "cohort";
 
-function computeSellerScore(listing) {
-  const rating = Number(listing.seller_rating || 0);
-  if (rating <= 0) return listing.seller_url ? 42 : 30;
-  return Math.min(100, rating * 20);
-}
+    if (source === "market_median") {
+      if (!sampleSize) sampleSize = 5;
+      if (!sellerCount) sellerCount = 3;
+      if (!metadataTier && !supported && sampleSize === 5) tier = "product";
+    } else if (source === "valuation") {
+      if (!sampleSize) sampleSize = 4;
+      if (!sellerCount) sellerCount = 2;
+    } else if (source === "market_reference_median") {
+      if (!tier || tier === "none") tier = "cohort";
+      if (!sampleSize) sampleSize = 5;
+      if (!sellerCount) sellerCount = 3;
+    } else if (source === "market_category_context" || source === "category_config") {
+      tier = "category";
+    }
+  }
 
-function marketConfidenceScore(listing, median) {
-  if (!median) return 20;
-  const sampleSize = Number(listing.market_insight?.sample_size || listing.market_sample_size || 0);
-  if (sampleSize >= 12) return 95;
-  if (sampleSize >= 7) return 82;
-  if (sampleSize >= 4) return 66;
-  return 45;
+  const evidence = median > 0
+    ? marketEvidenceConfidence({ sampleSize, sellerCount, oldestDays, spreadRatio, tier, supported })
+    : { score: 0, label: "none" };
+  return {
+    median,
+    source,
+    tier: tier || "none",
+    sampleSize,
+    sellerCount,
+    oldestDays,
+    spreadRatio,
+    supported,
+    confidence: evidence.score,
+    confidence_label: evidence.label
+  };
 }
 
 function getDetailScore(listing, productImageScore = imageQualityScore(listing)) {
   let score = 25;
-  const descriptionLength = String(listing.description || "").length;
+  const descriptionLength = String(listing.description || "").trim().length;
   if (descriptionLength >= 220) score += 25;
   else if (descriptionLength >= 80) score += 18;
   else if (descriptionLength >= 25) score += 8;
-  if (listing.location) score += 12;
+  if (listing.location && listing.location !== "Carousel SG") score += 12;
   if (listing.seller_url) score += 8;
+  else if (listing.seller_id || listing.seller_name) score += 5;
   if (productImageScore >= 70) score += 15;
   else if (productImageScore >= 45) score += 6;
   if (Array.isArray(listing.variations) && listing.variations.length > 0) score += 7;
@@ -184,9 +356,13 @@ function getDetailScore(listing, productImageScore = imageQualityScore(listing))
 }
 
 function imageQualityScore(listing) {
-  const images = Array.isArray(listing.image_urls) ? listing.image_urls : [];
+  const images = Array.isArray(listing.image_urls)
+    ? listing.image_urls
+    : Array.isArray(listing.original_image_urls)
+      ? listing.original_image_urls
+      : [];
   if (images.length === 0) return 20;
-  const productImages = images.filter((url) => !PROFILE_IMAGE_PATTERN.test(String(url || "")));
+  const productImages = images.filter((url) => !isBadImageUrl(url));
   if (productImages.length === 0) return 28;
   if (productImages.length >= 3) return 100;
   if (productImages.length === 2) return 86;
@@ -196,9 +372,9 @@ function imageQualityScore(listing) {
 function getDealPenalty(listing, context = {}) {
   const text = `${listing.title || ""} ${listing.description || ""}`.toLowerCase();
   let penalty = 0;
-  if (/\b(no nego|no negotiation|fixed|firm|no lowball|lowballers ignored)\b/.test(text)) penalty += 8;
-  if (/\b(repair|faulty|spoilt|not working|for parts|issue|defect|missing|cracked|broken)\b/.test(text)) penalty += 18;
-  if (/\b(deposit|preorder|pre-order|top up|trade only|swap only)\b/.test(text)) penalty += 12;
+  if (NO_NEGO_PATTERN.test(text)) penalty += 8;
+  if (DAMAGED_PATTERN.test(text)) penalty += 18;
+  if (mentionsRequiredDeposit(text) || PREORDER_PATTERN.test(text)) penalty += 12;
   if (WTB_SERVICE_PATTERN.test(text)) penalty += 30;
   if (OFF_PLATFORM_SPAM_PATTERN.test(text)) penalty += 30;
   if (PLACEHOLDER_PRICES.has(Number(listing.current_price || 0))) penalty += 20;
@@ -206,24 +382,28 @@ function getDealPenalty(listing, context = {}) {
   if (context.bundle) penalty += 7;
   if (context.productImageScore < 45) penalty += 16;
   if (context.confidence < 45) penalty += 14;
-  if (context.median && context.priceRatio < 0.35 && !context.bundle) penalty += 10;
-  if (String(listing.description || "").length < 25) penalty += 8;
+  if (context.median && context.priceRatio !== null && context.priceRatio < 0.35 && !context.bundle) penalty += 10;
+  if (String(listing.description || "").trim().length < 25) penalty += 8;
+  if (Number(listing.duplicate_count || 1) > 1) penalty += listing.duplicate_role === "secondary" ? 12 : 5;
+  if (context.median && context.marketConfidence < 40) penalty += 6;
   return penalty;
 }
 
 function computeConfidence(listing, context = {}) {
   let score = 0;
-  if (Number(listing.current_price || 0) > 0 && !PLACEHOLDER_PRICES.has(Number(listing.current_price || 0))) score += 15;
-  if (context.median) score += Math.min(25, 8 + context.marketConfidence * 0.18);
-  if (context.productImageScore >= 70) score += 18;
+  const price = Number(listing.current_price || 0);
+  if (price > 0 && !PLACEHOLDER_PRICES.has(price)) score += 12;
+  if (context.median) score += clampNumber(context.marketConfidence * 0.28, 0, 28);
+  if (context.productImageScore >= 70) score += 16;
   else if (context.productImageScore >= 45) score += 9;
-  if (String(listing.description || "").length >= 80) score += 16;
-  else if (String(listing.description || "").length >= 25) score += 8;
-  if (listing.location) score += 9;
-  if (listing.seller_url || Number(listing.seller_rating || 0) > 0) score += 8;
-  if (listing.condition && listing.condition !== "unknown") score += 5;
-  if (Array.isArray(listing.variations) && listing.variations.length > 0) score += 4;
-  return Math.max(0, Math.min(100, score));
+  const descriptionLength = String(listing.description || "").trim().length;
+  if (descriptionLength >= 80) score += 14;
+  else if (descriptionLength >= 25) score += 8;
+  if (listing.location) score += 7;
+  if (listing.seller_url || listing.seller_id || listing.seller_name || Number(listing.seller_rating || 0) > 0) score += 6;
+  if (normalizeCondition(listing.condition) !== "unknown") score += 5;
+  if (Array.isArray(listing.variations) && listing.variations.length > 0) score += 3;
+  return clampScore(score);
 }
 
 function scoreRiskFlags(listing, context = {}) {
@@ -233,10 +413,71 @@ function scoreRiskFlags(listing, context = {}) {
   if (context.productImageScore < 45) flags.push("weak_or_profile_only_images");
   if (context.confidence < 50) flags.push("low_data_confidence");
   if (!context.median) flags.push("no_reference_median");
-  if (context.median && context.priceRatio < 0.35) flags.push("too_far_below_market_verify");
-  if (String(listing.description || "").length < 25) flags.push("thin_description");
+  else if (context.marketConfidence < 40) flags.push("low_market_confidence");
+  if (context.median && context.priceRatio !== null && context.priceRatio < 0.35) flags.push("too_far_below_market_verify");
+  if (String(listing.description || "").trim().length < 25) flags.push("thin_description");
   if (WTB_SERVICE_PATTERN.test(`${listing.title || ""} ${listing.description || ""}`)) flags.push("wtb_or_service_language");
+  if (mentionsRequiredDeposit(`${listing.title || ""} ${listing.description || ""}`)) flags.push("deposit_requested");
+  if (Number(listing.duplicate_count || 1) > 1) {
+    flags.push(listing.duplicate_role === "secondary" ? "duplicate_repost" : "similar_listings_detected");
+  }
   return flags;
+}
+
+function buildDealReasons(context = {}) {
+  const reasons = [];
+  if (!context.reference || !context.median) {
+    reasons.push("No reliable market reference");
+  } else {
+    const delta = context.priceRatio !== null ? Math.round((context.priceRatio - 1) * 100) : 0;
+    reasons.push(`${context.median ? `Market reference S$${Math.round(context.median)}` : "No market"} (${delta <= 0 ? `${Math.abs(delta)}% below` : `${delta}% above`}, confidence ${Math.round(context.marketConfidence)})`);
+  }
+  if (context.accessory) reasons.push("Accessory/upgrade part capped");
+  if (context.bundle) reasons.push("Bundle/parts lot adjusted");
+  if (context.productImageScore < 45) reasons.push("Weak or profile-only images");
+  if (context.marketConfidence > 0 && context.marketConfidence < 40) reasons.push("Low market evidence confidence");
+  reasons.push(...(context.economics?.reasons || []).slice(0, 2));
+  if (context.confidence < 50) reasons.push(`Low data confidence (${Math.round(context.confidence)}/100)`);
+  const criticalFlags = (context.riskFlags || []).filter((flag) => ["duplicate_repost", "deposit_requested", "too_far_below_market_verify", "wtb_or_service_language"].includes(flag));
+  if (criticalFlags.length) reasons.push(`Risk flags: ${criticalFlags.slice(0, 3).join(", ")}`);
+  if (context.sellerReasons?.length && !/unknown/i.test(String(context.sellerReasons[0] || ""))) {
+    reasons.push(context.sellerReasons[0]);
+  }
+  return [...new Set(reasons)].slice(0, 8);
+}
+
+function estimateNegotiationPrice(listing, price, ageHours, median) {
+  if (!(price > 0)) return 0;
+  const text = `${listing.title || ""} ${listing.description || ""}`;
+  const noNego = NO_NEGO_PATTERN.test(text);
+  const ageFlexibility = 0.05 + 0.09 * (1 - Math.exp(-Math.max(0, ageHours) / 240));
+  const aboveMarket = median > 0 && price > median ? 0.02 : 0;
+  const discount = noNego ? Math.min(0.03, ageFlexibility * 0.3) : Math.min(0.16, ageFlexibility + aboveMarket);
+  return Math.round(price * (1 - discount));
+}
+
+function firstFinite(...values) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") continue;
+    const number = Number(value);
+    if (Number.isFinite(number)) return number;
+  }
+  return null;
+}
+
+function normalizeCategoryKey(value) {
+  return String(value || "general").trim().toLowerCase();
+}
+
+function positiveFinite(value) {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
+function finiteNumber(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
 }
 
 function isAccessoryListing(listing) {

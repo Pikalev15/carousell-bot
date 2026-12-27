@@ -6,7 +6,7 @@ import { applyRollingCategoryMedians } from "./categoryMedianAutoTune.js";
 import { applyScopedDuplicateInfo } from "./duplicateGroups.js";
 import { scoreDeal } from "./filterEngine.js";
 import { hydrateCarousellListings } from "./plusHydration.js";
-import { bulkUpsertListings, getAlerts, getDerivedListingsCacheToken, getPriceHistory, getState, markAlertsRead, readJson, writeJson } from "./store.js";
+import { bulkUpsertListings, getAlerts, getDerivedListingsCacheToken, getPriceHistory, getState, markAlertsRead, readJson, readListingSnapshot, writeJson } from "./store.js";
 import { enrichListingData, flattenListingForExport, parseStartUrls, searchBodyFromStartUrls, toCsv } from "./listingDataQuality.js";
 import { REFINED_RATINGS, saveRefinedListingLabel } from "./refinedFeedback.js";
 import { parseSearchQuery } from "./relevanceClassifier.js";
@@ -144,7 +144,7 @@ export function installPlusRuntime({ server, originalHandler, buildListings, cor
           sendCachedRepresentation(response, 200, cachedResponse);
           return;
         }
-        const state = await timed("getState:/api/listings", () => getState());
+        const state = await timed("getState:/api/listings", () => getState({ readonlyListings: true }));
         const options = filterOptions(url);
         const { sortBy, collapseDuplicates, listingFilter, ...buildOptions } = options;
         let listings = cachedScopedListings(state, url.searchParams.get("q"), buildOptions);
@@ -165,7 +165,7 @@ export function installPlusRuntime({ server, originalHandler, buildListings, cor
       }
 
       if (request.method === "GET" && url.pathname === "/api/deals") {
-        const state = await timed("getState:/api/deals", () => getState());
+        const state = await timed("getState:/api/deals", () => getState({ readonlyListings: true }));
         const deals = cachedScopedListings(state)
           .filter((listing) => !listing.classification.is_filtered)
           .filter((listing) => listing.score.is_deal);
@@ -174,14 +174,14 @@ export function installPlusRuntime({ server, originalHandler, buildListings, cor
       }
 
       if (request.method === "GET" && url.pathname === "/api/export/listings.csv") {
-        const state = await timed("getState:/api/export/listings.csv", () => getState());
+        const state = await timed("getState:/api/export/listings.csv", () => getState({ readonlyListings: true }));
         const listings = cachedScopedListings(state, url.searchParams.get("q"), filterOptions(url)).map(flattenListingForExport);
         sendCsv(response, "carousell-listings.csv", toCsv(listings));
         return;
       }
 
       if (request.method === "GET" && url.pathname === "/api/export/deals.csv") {
-        const state = await timed("getState:/api/export/deals.csv", () => getState());
+        const state = await timed("getState:/api/export/deals.csv", () => getState({ readonlyListings: true }));
         const deals = cachedScopedListings(state, url.searchParams.get("q"), { ...filterOptions(url), includeFiltered: false })
           .filter((listing) => !listing.classification?.is_filtered)
           .filter((listing) => listing.score?.is_deal)
@@ -201,7 +201,7 @@ export function installPlusRuntime({ server, originalHandler, buildListings, cor
       }
 
       if (request.method === "GET" && url.pathname === "/api/export/price-history.csv") {
-        const state = await timed("getState:/api/export/price-history.csv", () => getState());
+        const state = await timed("getState:/api/export/price-history.csv", () => getState({ readonlyListings: true }));
         const listings = cachedScopedListings(state, url.searchParams.get("q"), { ...filterOptions(url), includeFiltered: true });
         const rows = [];
         for (const listing of listings) {
@@ -262,7 +262,7 @@ export function installPlusRuntime({ server, originalHandler, buildListings, cor
           anchorLimit: nextBody.mode === "more" || body.mode === "more" ? 500 : 240,
           hydrateDetails: false
         });
-        const state = await timed("getState:/api/search", () => getState());
+        const state = await timed("getState:/api/search", () => getState({ readonlyListings: true }));
         const resultQuery = query || search.parsed?.primary?.query || "";
         const hydrationJob = createHydrationJob(search.results || [], resultQuery);
         sendJson(response, 200, {
@@ -422,7 +422,7 @@ export function installPlusRuntime({ server, originalHandler, buildListings, cor
 
   async function mergeHydratedListings(hydratedListings) {
     if (!hydratedListings?.length) return;
-    const current = await readJson("listings");
+    const current = await readListingSnapshot();
     const byCarousellId = new Map(current.map((listing, index) => [listing.carousell_id, { listing, index }]));
     const changedListings = [];
     for (const hydrated of hydratedListings) {
@@ -610,7 +610,7 @@ function yieldToEventLoop() {
 }
 
 async function findListingForTelegram(listingId) {
-  const listings = await readJson("listings");
+  const listings = await readListingSnapshot();
   return listings.find((item) => Number(item.id) === Number(listingId)) || null;
 }
 

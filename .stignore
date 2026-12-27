@@ -14,6 +14,10 @@
 (?i)*.key
 (?i)*.pfx
 *.sqlite*
+(?i)*.duckdb*
+(?i)*.mdb
+(?i)*.rdb
+(?i)auth.json
 *.db*
 *.rvf*
 .paper_options.lock
@@ -23,6 +27,11 @@
 *.tar*
 .git
 .worktrees
+.agents
+.codex
+.t3
+.gemini
+(?i)/runtime
 .venv
 venv
 node_modules

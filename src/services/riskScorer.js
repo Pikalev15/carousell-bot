@@ -1,6 +1,9 @@
+import { isBadImageUrl } from "../listingDataQuality.js";
+import { mentionsRequiredDeposit } from "../scoringMath.js";
+
 const PLACEHOLDER_PRICES = new Set([0, 1, 8, 12, 88, 111, 123, 888, 8888, 9999, 12345, 99999]);
 const RISK_KEYWORDS = [
-  { pattern: /\bdeposit\b/i, reason: "Mentions deposit" },
+  { pattern: /\bdeposit\b/i, reason: "Mentions deposit", deposit: true },
   { pattern: /\btelegram\b|\btg\b/i, reason: "Pushes Telegram contact" },
   { pattern: /\bwhats?app\s+only\b|\bwa\s+only\b/i, reason: "WhatsApp-only contact" },
   { pattern: /\bpaynow\s+first\b|\bpay\s*now\s+first\b/i, reason: "Asks for PayNow first" },
@@ -11,7 +14,7 @@ const RISK_KEYWORDS = [
   { pattern: /\bprice\s+on\s+request\b|\bpoa\b/i, reason: "Price hidden" }
 ];
 
-export function scoreListingRisk(listing, { market = {}, duplicate = {}, filters = [] } = {}) {
+export function scoreListingRisk(listing, { market = {}, duplicate = {}, filters = [], now = new Date() } = {}) {
   const reasons = [];
   let riskScore = 0;
   const price = Number(listing.current_price || 0);
@@ -36,7 +39,8 @@ export function scoreListingRisk(listing, { market = {}, duplicate = {}, filters
   }
 
   for (const keyword of RISK_KEYWORDS) {
-    if (keyword.pattern.test(text)) {
+    const matched = keyword.deposit ? mentionsRequiredDeposit(text) : keyword.pattern.test(text);
+    if (matched) {
       riskScore += 14;
       reasons.push(keyword.reason);
     }
@@ -61,7 +65,7 @@ export function scoreListingRisk(listing, { market = {}, duplicate = {}, filters
     reasons.push("Missing listing images");
   }
 
-  const sellerRisk = sellerTrustRisk(listing);
+  const sellerRisk = sellerTrustRisk(listing, now);
   riskScore += sellerRisk.penalty;
   reasons.push(...sellerRisk.reasons);
 
@@ -85,7 +89,7 @@ export function riskLevel(score) {
   return "low";
 }
 
-function sellerTrustRisk(listing) {
+function sellerTrustRisk(listing, now = new Date()) {
   const reasons = [];
   let penalty = 0;
   const rating = Number(listing.seller_rating || 0);
@@ -104,7 +108,7 @@ function sellerTrustRisk(listing) {
     reasons.push("Seller rating is low");
   }
 
-  if (isNewSeller(listing)) {
+  if (isNewSeller(listing, now)) {
     penalty += 12;
     reasons.push("Seller account appears new");
   }
@@ -125,15 +129,15 @@ function hasListingImages(listing) {
     ...(Array.isArray(listing.original_image_urls) ? listing.original_image_urls : []),
     listing.primary_image,
     listing.thumbnail_url
-  ].some(Boolean);
+  ].some((url) => url && !isBadImageUrl(url));
 }
 
-function isNewSeller(listing) {
+function isNewSeller(listing, now = new Date()) {
   const created = listing.seller_created_at || listing.seller_joined_at || listing.seller_since;
   if (!created) return false;
   const timestamp = new Date(created).getTime();
   if (!Number.isFinite(timestamp)) return false;
-  return Date.now() - timestamp < 30 * 24 * 60 * 60 * 1000;
+  return new Date(now).getTime() - timestamp < 30 * 24 * 60 * 60 * 1000;
 }
 
 function firstNumber(...values) {

@@ -6,6 +6,16 @@ import { classifyListing } from "../filterEngine.js";
 import { getDuplicateOverrides } from "../batchFeatures.js";
 import { analyzeListingRelevance } from "../relevanceClassifier.js";
 import { applyTrainingOverrides, predictPreference } from "../trainingModel.js";
+import { isBadImageUrl } from "../listingDataQuality.js";
+import {
+  clampNumber,
+  clampScore,
+  compactFreshnessScore,
+  sellerTrustScore,
+  shrinkScore,
+  smoothPriceScore,
+  valuationEconomicsScore
+} from "../scoringMath.js";
 
 const DEFAULT_MAX_PER_SEARCH = 5;
 const DEFAULT_MIN_FINAL_SCORE = 50;
@@ -42,30 +52,42 @@ export function buildTopDealsBySearch({ listings = [], searches = [], filters = 
 
 export function scoreListingForSearch(listing, search, { filters = [], config = {}, now = new Date(), duplicateIndex = null, valuationIndex = null, allListings = [listing], label = null } = {}) {
   const valuation = (valuationIndex || buildValuationIndex(allListings, { now })).forListing(listing);
+  const price = Number(listing.current_price || 0);
+  const estimate = Number(valuation.asking_price_estimate || 0);
+  const marketConfidence = Number(valuation.confidence_score || 0);
   const market = {
     category: String(listing.category || "general").toLowerCase(),
-    median: valuation.supported ? valuation.asking_price_estimate : 0,
+    median: estimate > 0 ? estimate : 0,
+    supported: Boolean(valuation.supported),
+    confidenceScore: marketConfidence,
+    tier: valuation.comparable_tier || "none",
+    spreadRatio: valuation.spread_ratio ?? null,
     sampleSize: valuation.comparable_count,
-    priceDeltaPercent: valuation.asking_price_estimate && Number(listing.current_price) ? Math.round(((Number(listing.current_price) - valuation.asking_price_estimate) / valuation.asking_price_estimate) * 100) : null,
-    priceRatio: valuation.asking_price_estimate && Number(listing.current_price) ? Number(listing.current_price) / valuation.asking_price_estimate : null
+    priceDeltaPercent: estimate > 0 && price > 0 ? Math.round(((price - estimate) / estimate) * 100) : null,
+    priceRatio: estimate > 0 && price > 0 ? price / estimate : null
   };
   const duplicate = duplicateInfoForListing(listing, duplicateIndex);
-  const price = priceDealScore(listing, search, market);
+  const priceResult = priceDealScore(listing, search, market);
   const keyword = keywordScore(listing, search);
-  const freshness = freshnessScore(getScrapedAgeHours(listing, now));
-  const seller = sellerTrustScore(listing);
+  const freshness = freshnessScore(listing, now);
+  const seller = sellerScoreForListing(listing);
   const duplicateDeal = duplicateDealScore(duplicate);
   const completeness = completenessScore(listing);
+  const economics = valuationEconomicsScore({ price, valuation, marketConfidence });
 
   const dealScore = clampScore(
-    price.score * 0.42 +
-      keyword.score * 0.22 +
-      freshness.score * 0.12 +
-      seller.score * 0.08 +
-      duplicateDeal.score * 0.08 +
-      completeness.score * 0.08
+    priceResult.score * 0.34 +
+      economics.score * 0.16 +
+      keyword.score * 0.18 +
+      freshness.score * 0.1 +
+      seller.score * 0.06 +
+      duplicateDeal.score * 0.06 +
+      completeness.score * 0.1
   );
-  const risk = scoreListingRisk(listing, { market, duplicate, filters, now });
+  const riskMarket = valuation.supported
+    ? market
+    : { ...market, median: 0, priceRatio: null, priceDeltaPercent: null };
+  const risk = scoreListingRisk(listing, { market: riskMarket, duplicate, filters, now });
   const relevance = analyzeListingRelevance(listing, search?.query || "");
   const enrichedListing = { ...listing, relevance_analysis: relevance, relevance_score: relevance.score, relevance_flags: relevance.flags };
   const prediction = predictPreference(enrichedListing, config.trainingModel || {});
@@ -82,8 +104,15 @@ export function scoreListingForSearch(listing, search, { filters = [], config = 
     valuation.resale.eligible = false;
   }
   const finalScore = clampScore(dealScore - risk.riskScore);
+  const confidenceScore = clampScore(
+    (valuation.supported ? Math.min(1, marketConfidence / 100) * 55 : market.confidenceScore >= 40 ? market.confidenceScore * 0.35 : 0) +
+    completeness.score * 0.25 +
+    keyword.score * 0.1 +
+    seller.score * 0.1
+  );
   const dealReasons = [
-    ...price.reasons,
+    ...priceResult.reasons,
+    ...economics.reasons.slice(0, 1),
     ...keyword.reasons,
     ...freshness.reasons,
     ...seller.reasons,
@@ -98,6 +127,7 @@ export function scoreListingForSearch(listing, search, { filters = [], config = 
     riskScore: risk.riskScore,
     finalScore,
     score: finalScore,
+    confidenceScore,
     riskLevel: risk.riskLevel,
     classificationFiltered,
     classification,
@@ -106,18 +136,20 @@ export function scoreListingForSearch(listing, search, { filters = [], config = 
     riskReasons: risk.riskReasons,
     reasons: [...dealReasons.slice(0, 4), ...risk.riskReasons.slice(0, 3)],
     components: {
-      price: Math.round(price.score),
+      price: Math.round(priceResult.score),
+      economics: Math.round(economics.score),
       keyword: Math.round(keyword.score),
       freshness: Math.round(freshness.score),
       seller: Math.round(seller.score),
       duplicate: Math.round(duplicateDeal.score),
       completeness: Math.round(completeness.score),
-      risk: risk.riskScore
+      risk: risk.riskScore,
+      confidence: confidenceScore
     },
     market,
     valuation,
     duplicate,
-    price: Number(listing.current_price || 0)
+    price
   };
 }
 
@@ -130,32 +162,51 @@ function priceDealScore(listing, search, market) {
   if (PLACEHOLDER_PRICES.has(price) || price <= 0) return { score: 0, reasons: ["Placeholder or missing price"] };
 
   const ceiling = Number(search?.price_ceiling || 0);
+  const reasons = [];
+  let ceilingScore = null;
   if (ceiling > 0) {
     if (price > ceiling) return { score: 18, reasons: [`Above watched-search ceiling S$${ceiling.toLocaleString("en-SG")}`] };
     const ratio = price / ceiling;
-    return {
-      score: clampScore(96 - ratio * 26),
-      reasons: [`Within watched-search ceiling: S$${price.toLocaleString("en-SG")} of S$${ceiling.toLocaleString("en-SG")}`]
-    };
+    ceilingScore = clampScore(96 - ratio * 26);
+    reasons.push(`Within watched-search ceiling: S$${price.toLocaleString("en-SG")} of S$${ceiling.toLocaleString("en-SG")}`);
   }
 
-  if (!market.median || !market.priceRatio) return { score: 52, reasons: ["No market median available"] };
-  const below = market.priceDeltaPercent < 0 ? `${Math.abs(market.priceDeltaPercent)}% below market median` : "";
-  if (market.priceRatio <= 0.45) return { score: 96, reasons: [below || "Far below market median"] };
-  if (market.priceRatio <= 0.65) return { score: 88, reasons: [below || "Below market median"] };
-  if (market.priceRatio <= 0.82) return { score: 76, reasons: [below || "Slightly below market median"] };
-  if (market.priceRatio <= 1) return { score: 62, reasons: [below || "Near market median"] };
-  if (market.priceRatio <= 1.2) return { score: 42, reasons: [`${market.priceDeltaPercent}% above market median`] };
-  return { score: 20, reasons: [`${market.priceDeltaPercent}% above market median`] };
+  let marketScore = null;
+  if (market.median > 0 && market.priceRatio) {
+    const raw = smoothPriceScore(market.priceRatio);
+    const confidence = clampNumber(market.confidenceScore || (market.supported ? 75 : 45), 0, 100);
+    marketScore = clampScore(shrinkScore(raw, confidence, 50, 0.3));
+    const delta = market.priceDeltaPercent;
+    if (delta !== null && delta !== undefined) {
+      reasons.push(delta <= 0 ? `${Math.abs(delta)}% below market median` : `${delta}% above market median`);
+    } else {
+      reasons.push("Market median comparison available");
+    }
+  }
+
+  if (ceilingScore !== null && marketScore !== null) {
+    const confidenceWeight = clampNumber((market.confidenceScore || 45) / 100, 0.3, 0.75);
+    return {
+      score: clampScore(marketScore * confidenceWeight + ceilingScore * (1 - confidenceWeight)),
+      reasons,
+      ceilingScore,
+      marketScore
+    };
+  }
+  if (ceilingScore !== null) return { score: ceilingScore, reasons, ceilingScore };
+  if (marketScore !== null) return { score: marketScore, reasons, marketScore };
+  return { score: 24, reasons: ["No market median available"] };
 }
 
 function keywordScore(listing, search) {
   const tokens = searchTokens(search);
   if (tokens.length === 0) return { score: 55, reasons: ["No search keywords configured"] };
   const text = listingText(listing);
-  const query = String(search?.query || "").trim().toLowerCase();
-  const exactQuery = query && text.includes(query);
-  const hits = tokens.filter((token) => text.includes(token));
+  const words = new Set(tokenize(text));
+  const normalizedText = ` ${tokenize(text).join(" ")} `;
+  const query = tokenize(String(search?.query || "")).join(" ");
+  const exactQuery = query && normalizedText.includes(` ${query} `);
+  const hits = tokens.filter((token) => words.has(token));
   const ratio = hits.length / tokens.length;
 
   if (exactQuery) return { score: 100, reasons: ["Exact keyword match"] };
@@ -164,41 +215,32 @@ function keywordScore(listing, search) {
   return { score: 12, reasons: ["Weak keyword match"] };
 }
 
-function freshnessScore(ageHours) {
-  if (ageHours <= 2) return { score: 100, reasons: ["Scraped in the last 2 hours"] };
-  if (ageHours <= 6) return { score: 90, reasons: ["Scraped today"] };
-  if (ageHours <= 12) return { score: 78, reasons: ["Scraped today"] };
-  if (ageHours <= 24) return { score: 62, reasons: ["Scraped in the last 24 hours"] };
-  return { score: 0, reasons: ["Older than digest window"] };
+function freshnessScore(listing, now = new Date()) {
+  const scrapedAge = getScrapedAgeHours(listing, now);
+  const scrapedFreshness = compactFreshnessScore(scrapedAge);
+  const listedAge = getListedAgeHours(listing, now);
+  if (listedAge === null) {
+    return {
+      score: scrapedFreshness,
+      reasons: [scrapedFreshness >= 80 ? "Recently scraped" : "Scraped earlier in digest window"]
+    };
+  }
+  const listedFreshness = compactFreshnessScore(listedAge);
+  const score = clampScore(scrapedFreshness * 0.8 + listedFreshness * 0.2);
+  const reasons = [];
+  if (scrapedFreshness >= 80) reasons.push("Recently scraped");
+  if (listedAge <= 24) reasons.push("Recently listed");
+  if (!reasons.length) reasons.push("Older listing in digest window");
+  return { score, reasons };
 }
 
-function sellerTrustScore(listing) {
-  const rating = Number(listing.seller_rating || 0);
+function sellerScoreForListing(listing) {
   const reviewCount = firstNumber(listing.seller_review_count, listing.review_count, listing.seller_reviews, listing.reviews_count, listing.feedback_count);
-  const reasons = [];
-  let score = 52;
-
-  if (rating >= 4.8) {
-    score = 95;
-    reasons.push("Highly rated seller");
-  } else if (rating >= 4.3) {
-    score = 80;
-    reasons.push("Good seller rating");
-  } else if (rating > 0 && rating < 4) {
-    score = 32;
-    reasons.push("Seller rating is weak");
-  } else {
-    reasons.push("Seller trust unknown");
-  }
-
-  if (reviewCount !== null && reviewCount >= 10) {
-    score = Math.min(100, score + 8);
-    reasons.push("Seller has review history");
-  } else if (reviewCount !== null && reviewCount <= 2) {
-    score = Math.max(20, score - 12);
-  }
-
-  return { score, reasons };
+  return sellerTrustScore({
+    rating: listing.seller_rating,
+    reviewCount,
+    hasProfile: Boolean(listing.seller_url || listing.seller_id || listing.seller_name)
+  });
 }
 
 function duplicateDealScore(duplicate) {
@@ -224,15 +266,15 @@ function completenessScore(listing) {
     reasons.push("Has listing images");
   }
   if (listing.location) score += 12;
-  if (listing.seller_url || listing.seller_name) score += 11;
+  if (listing.seller_url || listing.seller_name || listing.seller_id) score += 11;
   return { score: clampScore(score), reasons };
 }
 
 function matchesSearch(listing, search) {
   const tokens = searchTokens(search);
   if (tokens.length === 0) return true;
-  const text = listingText(listing);
-  return tokens.some((token) => text.includes(token));
+  const words = new Set(tokenize(listingText(listing)));
+  return tokens.some((token) => words.has(token));
 }
 
 function searchTokens(search) {
@@ -265,6 +307,17 @@ function getScrapedAgeHours(listing, now) {
   return Math.max(0, (new Date(now).getTime() - time) / 3600000);
 }
 
+function getListedAgeHours(listing, now) {
+  if (listing.listed_age_minutes !== null && listing.listed_age_minutes !== undefined) {
+    const minutes = Number(listing.listed_age_minutes);
+    return Number.isFinite(minutes) ? Math.max(0, minutes / 60) : null;
+  }
+  if (!listing.listed_at) return null;
+  const time = new Date(listing.listed_at).getTime();
+  if (!Number.isFinite(time)) return null;
+  return Math.max(0, (new Date(now).getTime() - time) / 3600000);
+}
+
 function listingTime(listing) {
   return new Date(listing.scraped_at || listing.listed_at || listing.details_scraped_at || 0).getTime() || 0;
 }
@@ -273,13 +326,17 @@ function listingText(listing) {
   return `${listing.title || ""} ${listing.description || ""} ${listing.category || ""} ${listing.condition || ""}`.toLowerCase();
 }
 
+function tokenize(text) {
+  return String(text || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+}
+
 function hasListingImages(listing) {
   return [
     ...(Array.isArray(listing.image_urls) ? listing.image_urls : []),
     ...(Array.isArray(listing.original_image_urls) ? listing.original_image_urls : []),
     listing.primary_image,
     listing.thumbnail_url
-  ].some(Boolean);
+  ].some((url) => url && !isBadImageUrl(url));
 }
 
 function firstNumber(...values) {
@@ -289,8 +346,4 @@ function firstNumber(...values) {
     if (Number.isFinite(number)) return number;
   }
   return null;
-}
-
-function clampScore(value) {
-  return Math.max(0, Math.min(100, Math.round(Number(value) || 0)));
 }

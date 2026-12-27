@@ -33,10 +33,18 @@ const jsonPaths = {
   activity: path.join(dataDir, "activity.local.json")
 };
 
+const statements = new Map();
+let listingSnapshot;
 const db = openDatabase();
 if (db) {
   ensureSchema();
   migrateJsonIfNeeded();
+}
+
+// Only use for fixed SQL. Queries with variable placeholder counts stay uncached.
+function statement(sql) {
+  if (!statements.has(sql)) statements.set(sql, db.prepare(sql));
+  return statements.get(sql);
 }
 
 export function getDatabase() {
@@ -44,6 +52,8 @@ export function getDatabase() {
 }
 
 export function closeDatabase() {
+  listingSnapshot = undefined;
+  statements.clear();
   db?.close();
 }
 
@@ -57,7 +67,7 @@ export function getDerivedListingsVersion() {
 
 export function getDerivedListingsCacheToken() {
   if (!db) return null;
-  const externalVersion = Number(db.prepare("PRAGMA data_version").get().data_version || 0);
+  const externalVersion = Number(statement("PRAGMA data_version").get().data_version || 0);
   return `${derivedListingsVersion}:${externalVersion}`;
 }
 
@@ -69,9 +79,36 @@ export async function writeJson(name, value) {
   writeCollection(name, value);
 }
 
-export async function getState() {
+function localChanges() {
+  return statement("SELECT total_changes() AS count").get().count;
+}
+
+function freezeRecord(value) {
+  if (value && typeof value === "object") {
+    for (const key of Object.keys(value)) freezeRecord(value[key]);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+// Server callers replace rows in their own array. Ordinary readJson callers
+// still receive independent, mutable records, including nested fields.
+export function readListingSnapshot() {
+  if (!db || db.isTransaction) return readCollection("listings");
+  // Sample before SELECT so a concurrent commit can only cause an extra refresh.
+  const external = statement("PRAGMA data_version").get().data_version;
+  const local = localChanges();
+  if (listingSnapshot?.external !== external || listingSnapshot.local !== local) {
+    const rows = readCollection("listings");
+    for (const row of rows) freezeRecord(row);
+    listingSnapshot = { external, local, rows };
+  }
+  return listingSnapshot.rows.slice();
+}
+
+export async function getState({ readonlyListings = false } = {}) {
   const [listings, filters, sellers, config, labels, trainingModel, searches, watchedSearches, alerts] = await Promise.all([
-    readJson("listings"),
+    readonlyListings ? readListingSnapshot() : readJson("listings"),
     readJson("filters"),
     readJson("sellers"),
     readJson("config"),
@@ -97,7 +134,7 @@ export function upsertListing(listing) {
     next.id = nextListingId();
   }
 
-  db.prepare(`
+  statement(`
     INSERT INTO listings (
       id, carousell_id, title, description, category, condition, seller_id, seller_name,
       seller_rating, location, current_price, scraped_at, payload
@@ -153,28 +190,47 @@ export function bulkUpsertListings(listings) {
     if (results.length) writeCollection("listings", current);
     return results;
   }
-  return runTransaction(() => listings.map((item) => upsertListing(item)));
+  const snapshot = listingSnapshot && !db.isTransaction && listingSnapshot.local === localChanges()
+    ? listingSnapshot : null;
+  const results = runTransaction(() => listings.map((item) => upsertListing(item)));
+  if (snapshot && results.length) {
+    // Patch only after commit. Keep the previous external version so concurrent
+    // commits from other connections still force a reload on the next read.
+    const changed = new Map(results.map(row => [row.id, row]));
+    const rows = snapshot.rows.map(row => {
+      const update = changed.get(row.id);
+      if (!update) return row;
+      changed.delete(row.id);
+      return freezeRecord(structuredClone(update));
+    });
+    if (changed.size) {
+      for (const row of changed.values()) rows.push(freezeRecord(structuredClone(row)));
+      rows.sort((a, b) => a.id - b.id);
+    }
+    listingSnapshot = { ...snapshot, local: localChanges(), rows };
+  }
+  return results;
 }
 
 export function getListingById(id) {
   if (!db) return readCollection("listings").find((listing) => Number(listing.id) === Number(id)) || null;
-  const row = db.prepare("SELECT payload FROM listings WHERE id = ?").get(Number(id));
+  const row = statement("SELECT payload FROM listings WHERE id = ?").get(Number(id));
   return row ? normalizeStoredListingPrice(parsePayload(row.payload)) : null;
 }
 
 export function getListingByCarousellId(carousellId) {
   if (!carousellId) return null;
   if (!db) return readCollection("listings").find((listing) => listing.carousell_id === carousellId) || null;
-  const row = db.prepare("SELECT payload FROM listings WHERE carousell_id = ?").get(carousellId);
+  const row = statement("SELECT payload FROM listings WHERE carousell_id = ?").get(carousellId);
   return row ? normalizeStoredListingPrice(parsePayload(row.payload)) : null;
 }
 
 export function addPriceHistory(listingId, price, recordedAt = new Date().toISOString()) {
   if (!listingId || Number(price || 0) < 0) return null;
   if (!db) return null;
-  const previous = db.prepare("SELECT price FROM price_history WHERE listing_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1").get(Number(listingId));
+  const previous = statement("SELECT price FROM price_history WHERE listing_id = ? ORDER BY recorded_at DESC, id DESC LIMIT 1").get(Number(listingId));
   if (previous && Number(previous.price) === Number(price)) return previous;
-  return db.prepare("INSERT INTO price_history (listing_id, price, recorded_at) VALUES (?, ?, ?)").run(Number(listingId), Number(price || 0), recordedAt);
+  return statement("INSERT INTO price_history (listing_id, price, recorded_at) VALUES (?, ?, ?)").run(Number(listingId), Number(price || 0), recordedAt);
 }
 
 export function getPriceHistory(listingId) {
@@ -664,7 +720,7 @@ function activityRow(activity) {
 
 function nextListingId() {
   if (!db) return Math.max(0, ...readCollection("listings").map((item) => Number(item.id || 0))) + 1;
-  return Number(db.prepare("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM listings").get().id);
+  return Number(statement("SELECT COALESCE(MAX(id), 0) + 1 AS id FROM listings").get().id);
 }
 
 function nextWatchedSearchId() {
@@ -812,23 +868,23 @@ function withConfigDefaults(config) {
     "Storage": ["ssd", "nvme", "m.2", "hard disk", "nas drive"]
   };
   return {
-    ...(config || {}),
+    ...config,
     categoryPresets: {
       ...defaultCategoryPresets,
-      ...(config?.categoryPresets || {})
+      ...config?.categoryPresets
     },
     priceTargets: Array.isArray(config?.priceTargets) ? config.priceTargets : [],
     imageCache: {
       enabled: true,
       maxAgeDays: 14,
       maxFiles: 500,
-      ...(config?.imageCache || {})
+      ...config?.imageCache
     },
     scrapeHealthCheck: {
       enabled: true,
       minResultRatio: 0.2,
       minPreviousResults: 5,
-      ...(config?.scrapeHealthCheck || {})
+      ...config?.scrapeHealthCheck
     },
     telegram: {
       botToken: "",

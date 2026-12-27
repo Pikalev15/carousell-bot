@@ -2,18 +2,35 @@ import { parseMoney } from "./currency.js";
 import { normalizeScrapeResult, SCRAPE_STATUSES } from "./scrapeResult.js";
 import { buildPageSnapshot, classifyScrapeStatus, parserLabel, validateSearchPage } from "./scrapePageDiagnostics.js";
 import { withBrowserSlot } from "./browserLimiter.js";
+import {
+  createBrowserPage,
+  dismissConsent,
+  markContextChallenged,
+  normalizeAttempts,
+  parseRetryAfterMs,
+  retryDelayMs,
+  waitForSearchOutcome,
+  withDetailPageAttempts
+} from "./browserSession.js";
 
 const CAROUSELL_BASE_URL = "https://www.carousell.sg";
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
 const EXCLUDED_IMAGE_PATTERN = /(avatar|profile[-_]?(pic|photo|image)|user[-_]?icon|placeholder|sprite|favicon|\blogo\b|blank\.gif|1x1|loading[-_]?spinner|badge|star-rating|verified-icon)/i;
+const NEXT_DATA_OPEN_PATTERN = /<script[^>]+id=["']__NEXT_DATA__["'][^>]*>/i;
+const DETAIL_STALE_AFTER_MS = 6 * 60 * 60 * 1000;
+const PLACEHOLDER_PRICES = new Set([0, 1, 8, 88, 888, 8888, 9999, 12345]);
+const SEARCH_RETRY_STATUSES = new Set([
+  SCRAPE_STATUSES.BLOCKED,
+  SCRAPE_STATUSES.TIMEOUT,
+  SCRAPE_STATUSES.NETWORK_ERROR
+]);
 
 export async function searchCarousell(query, options = {}) {
   const startedAt = new Date().toISOString();
   const startedMs = Date.now();
   const limit = options.limit === "all" ? Infinity : Number(options.limit || 24);
-  const searchUrl = `${CAROUSELL_BASE_URL}/search/${encodeURIComponent(query)}?addRecent=true&canChangeKeyword=true&includeSuggestions=true&searchId=${Date.now()}`;
-  const pageData = await withBrowserSlot(() => fetchWithBrowser(searchUrl, { ...options, limit, query, startedAt }));
+  const baseUrl = String(options.baseUrl || process.env.CAROUSELL_BASE_URL || CAROUSELL_BASE_URL).replace(/\/+$/, "");
+  const searchUrl = `${baseUrl}/search/${encodeURIComponent(query)}?addRecent=true&canChangeKeyword=true&includeSuggestions=true&searchId=${Date.now()}`;
+  const pageData = await fetchWithBrowser(searchUrl, { ...options, limit, query, startedAt });
   const found = new Map();
 
   for (const listing of pageData.domListings || []) {
@@ -51,7 +68,10 @@ export async function searchCarousell(query, options = {}) {
       final_url: pageData.snapshot?.final_url || searchUrl,
       body_text_sample: pageData.snapshot?.body_text_sample || "",
       html_length: pageData.snapshot?.html_length ?? 0,
-      validation_reason: validation.reason
+      validation_reason: validation.reason,
+      attempts: pageData.attempts ?? 1,
+      retry_reasons: pageData.retry_reasons || [],
+      http_status: pageData.http_status ?? null
     }
   });
 
@@ -70,6 +90,8 @@ export async function searchCarousell(query, options = {}) {
     started_at: scrapeResult.started_at,
     finished_at: scrapeResult.finished_at,
     error: scrapeResult.error,
+    attempts: pageData.attempts ?? 1,
+    retry_reasons: pageData.retry_reasons || [],
     diagnostic: scrapeResult.diagnostic,
     scrape_result: scrapeResult,
     results: listings
@@ -77,46 +99,55 @@ export async function searchCarousell(query, options = {}) {
 }
 
 export async function hydrateCarousellListings(listings, options = {}) {
-  const candidates = Array.isArray(listings) ? listings.filter((listing) => normalizeUrl(listing.carousell_url || listing.url)) : [];
+  const candidates = Array.isArray(listings) ? listings.filter((listing) => typeof listing === "object" && listing && normalizeUrl(listing.carousell_url || listing.url)) : [];
   if (candidates.length === 0) return [];
-  const { browser } = await newBrowserPage(options);
-  try {
-    const concurrency = Math.max(1, Math.min(4, Number(options.concurrency || 2)));
-    const jitterMs = Math.max(0, Number(options.jitterMs || 0));
-    const hydrated = new Array(candidates.length);
-    let cursor = 0;
+  const concurrency = Math.max(1, Math.min(4, Number(options.concurrency || 3)));
+  const jitterMs = Math.max(0, Number(options.jitterMs || 0));
+  const skipFreshDetails = options.skipFreshDetails !== false && !options.force;
+  const hydrated = Array.from({ length: candidates.length });
+  let cursor = 0;
 
-    async function worker() {
-      while (cursor < candidates.length) {
-        const index = cursor;
-        cursor += 1;
-        if (jitterMs) await delay(Math.round(Math.random() * jitterMs));
-        hydrated[index] = await withBrowserSlot(() => hydrateStoredListingDetail(browser, candidates[index]));
+  async function worker() {
+    while (cursor < candidates.length) {
+      const index = cursor;
+      cursor += 1;
+      if (jitterMs) await delay(Math.round(Math.random() * jitterMs));
+      const candidate = candidates[index];
+      if (skipFreshDetails && !needsListingDetailHydration(candidate)) {
+        hydrated[index] = candidate;
+        continue;
       }
+      hydrated[index] = await hydrateStoredListingDetail(candidate, options);
     }
-
-    await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, worker));
-    return hydrated.filter(Boolean);
-  } finally {
-    await browser.close();
   }
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, worker));
+  return hydrated.filter(Boolean);
 }
 
-export async function refreshCarousellListingDetails(listing) {
+export function needsListingDetailHydration(listing, options = {}) {
+  if (!listing || typeof listing !== "object") return false;
+  const staleAfterMs = Math.max(0, Number(options.staleAfterMs || DETAIL_STALE_AFTER_MS));
+  const scrapedAt = Date.parse(listing.details_scraped_at || "");
+  if (!Number.isFinite(scrapedAt) || Date.now() - scrapedAt > staleAfterMs) return true;
+  if (!listing.description || String(listing.description).trim().length < 50) return true;
+  if (!Array.isArray(listing.image_urls) || listing.image_urls.length === 0) return true;
+  const location = cleanLocation(listing.location || "");
+  if (!location) return true;
+  if (PLACEHOLDER_PRICES.has(Number(listing.current_price || 0))) return true;
+  return false;
+}
+
+export async function refreshCarousellListingDetails(listing, options = {}) {
   const url = normalizeUrl(listing.carousell_url || listing.url);
   if (!url) throw new Error("listing has no Carousell URL");
 
-  const { page, browser } = await newBrowserPage();
-  try {
-    return await withBrowserSlot(async () => {
-      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 20000 });
-      await page.waitForLoadState("networkidle", { timeout: 6000 }).catch(() => {});
-      await expandDetailSections(page);
-      const details = await readDetailPage(page);
-      const seller = extractSellerFromDetails(details, listing.seller_name);
-      const description = extractDescription(details.bodyText, details.metaDescription, listing.title);
-      const location = extractLocation(details.bodyText, details.jsonLd, description, details.locationLinks);
-      return {
+  const result = await withDetailPageAttempts(url, options, async (page) => {
+    const details = await readDetailPage(page);
+    const seller = extractSellerFromDetails(details, listing.seller_name);
+    const description = extractDescription(details.bodyText, details.metaDescription, listing.title);
+    const location = extractLocation(details.bodyText, details.jsonLd, description, details.locationLinks);
+    return {
       description,
       seller_name: seller.name || listing.seller_name,
       seller_id: seller.id || listing.seller_id,
@@ -125,93 +156,197 @@ export async function refreshCarousellListingDetails(listing) {
       current_price: listing.display_price || listing.current_price,
       price_source: "card",
       image_urls: mergeImageUrls(details.imageUrls, listing.image_urls),
-        scraped_at: new Date().toISOString()
-      };
+      scraped_at: new Date().toISOString()
+    };
+  });
+  if (!result.ok) throw result.error || new Error("Listing detail refresh failed");
+  return result.value;
+}
+
+async function attemptSearchPage(url, options = {}) {
+  const session = await createBrowserPage({
+    freshContext: Boolean(options.freshContext),
+    blockResources: options.blockResources !== false,
+    userAgent: options.userAgent
+  });
+  const { page, context } = session;
+  let navigationError = null;
+  let response = null;
+  let httpStatus = null;
+  let retryAfterMs = 0;
+
+  try {
+    response = await page.goto(url, {
+      waitUntil: "domcontentloaded",
+      timeout: Math.max(50, Number(options.searchNavigationTimeoutMs || options.navigationTimeoutMs || 25000))
+    }).catch((error) => {
+      navigationError = error;
+      return null;
     });
+    if (response) {
+      httpStatus = response.status();
+      retryAfterMs = parseRetryAfterMs(response);
+    }
+
+    if (!navigationError && (!httpStatus || httpStatus < 400)) {
+      await waitForSearchOutcome(page, {
+        timeout: Math.max(50, Number(options.searchWaitTimeoutMs || options.waitTimeoutMs || 8000))
+      });
+      await dismissConsent(page);
+    }
+
+    const html = await page.content().catch(() => "");
+    const snapshot = await readSearchPageSnapshot(page, html, url, httpStatus);
+    let status = classifyScrapeStatus(snapshot, [], navigationError);
+    if (!navigationError && response && [401, 403, 429, 503].includes(httpStatus)) {
+      if (httpStatus === 503 && !snapshot.anchors_found) status = SCRAPE_STATUSES.NETWORK_ERROR;
+      else if (status !== SCRAPE_STATUSES.SUCCESS && status !== SCRAPE_STATUSES.ZERO_RESULTS) status = SCRAPE_STATUSES.BLOCKED;
+    }
+    if (status === SCRAPE_STATUSES.BLOCKED) await markContextChallenged(context);
+
+    let domListings = [];
+    const skipExtraction = [SCRAPE_STATUSES.BLOCKED, SCRAPE_STATUSES.TIMEOUT, SCRAPE_STATUSES.NETWORK_ERROR].includes(status);
+    const hasAnchors = snapshot.anchors_found === null || snapshot.anchors_found === undefined || snapshot.anchors_found > 0;
+    if (!skipExtraction && hasAnchors) {
+      domListings = await extractDomListings(page, options).catch(() => []);
+    }
+
+    return {
+      pageData: { html, domListings, snapshot, http_status: httpStatus },
+      status,
+      httpStatus,
+      error: navigationError,
+      retryAfterMs
+    };
+  } catch (error) {
+    return {
+      pageData: {
+        html: "",
+        domListings: [],
+        snapshot: buildPageSnapshot({ requested_url: url, final_url: url }),
+        http_status: httpStatus
+      },
+      status: classifyScrapeStatus({}, [], error),
+      httpStatus,
+      error,
+      retryAfterMs
+    };
   } finally {
-    await browser.close();
+    await session.close().catch(() => {});
   }
 }
 
 async function fetchWithBrowser(url, options = {}) {
-  const { page, browser } = await newBrowserPage(options);
-  let navigationError = null;
-  try {
-    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 }).catch((error) => {
-      navigationError = error;
-    });
-    await page.waitForSelector('a[href*="/p/"], script#__NEXT_DATA__', { timeout: 10000 }).catch(() => {});
-    const html = await page.content().catch(() => "");
-    const snapshot = await readSearchPageSnapshot(page, html, url);
-    const status = classifyScrapeStatus(snapshot, [], navigationError);
-    let domListings = [];
+  const maxAttempts = normalizeAttempts(options.maxAttempts ?? options.searchAttempts, 3, 5);
+  const retryReasons = [];
+  let lastResult = null;
 
-    if (status !== SCRAPE_STATUSES.BLOCKED && status !== SCRAPE_STATUSES.TIMEOUT && status !== SCRAPE_STATUSES.NETWORK_ERROR) {
-      domListings = await page.evaluate((anchorLimit) => {
-        const anchors = [...document.querySelectorAll('a[href*="/p/"]')];
-        return anchors.slice(0, anchorLimit).map((anchor) => {
-          let node = anchor;
-          let cardText = anchor.innerText || "";
-          for (let depth = 0; depth < 5 && node?.parentElement; depth += 1) {
-            node = node.parentElement;
-            const text = node.innerText || "";
-            if (text.length > cardText.length && text.length < 1200) cardText = text;
-          }
-          const imageUrls = collectDomImageUrls(node || anchor, anchor);
-          return {
-            title: anchor.innerText || cardText,
-            cardText,
-            price: cardText,
-            url: anchor.href,
-            imageUrls
-          };
-        });
-
-        function collectDomImageUrls(...roots) {
-          const urls = [];
-          const add = (value) => {
-            if (!value) return;
-            for (const candidate of String(value).split(",")) {
-              const url = candidate.trim().split(/\s+/)[0].replace(/^["']|["']$/g, "");
-              if (url && !urls.includes(url)) urls.push(url);
-            }
-          };
-          for (const root of roots) {
-            if (!root) continue;
-            root.querySelectorAll?.("img, source").forEach((image) => {
-              add(image.currentSrc);
-              add(image.src);
-              add(image.srcset);
-              add(image.getAttribute("data-src"));
-              add(image.getAttribute("data-original"));
-              add(image.getAttribute("data-lazy-src"));
-            });
-            root.querySelectorAll?.("[style*='background']").forEach((element) => {
-              const match = String(element.getAttribute("style") || "").match(/url\((["']?)(.*?)\1\)/i);
-              add(match?.[2]);
-            });
-          }
-          return urls;
-        }
-      }, resolveAnchorLimit(options)).catch(() => []);
-    }
-
-    if (options.hydrateDetails !== false && domListings.length > 0) {
-      domListings = await enrichListingDetails(browser, domListings, options.limit || 24, options);
-    }
-
-    return {
-      html,
-      domListings,
-      snapshot,
-      error: navigationError ? navigationError.message : null
-    };
-  } finally {
-    await browser.close();
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const result = await withBrowserSlot(() => attemptSearchPage(url, {
+      ...options,
+      freshContext: attempt > 1 || Boolean(options.freshContext),
+      attempt
+    }));
+    lastResult = result;
+    if (!SEARCH_RETRY_STATUSES.has(result.status) || attempt === maxAttempts) break;
+    retryReasons.push(result.status);
+    await delay(retryDelayMs(attempt, {
+      ...options,
+      retryAfterMs: result.retryAfterMs || 0
+    }));
   }
+
+  const finishedAttempts = lastResult ? (retryReasons.length + 1) : 0;
+  const pageData = lastResult?.pageData || {
+    html: "",
+    domListings: [],
+    snapshot: buildPageSnapshot({ requested_url: url, final_url: url }),
+    http_status: null
+  };
+  let domListings = pageData.domListings || [];
+  const finalStatus = lastResult?.status || classifyScrapeStatus(pageData.snapshot, [], lastResult?.error);
+  if (options.hydrateDetails !== false && domListings.length > 0 && !SEARCH_RETRY_STATUSES.has(finalStatus)) {
+    domListings = await enrichListingDetails(domListings, options.limit || 24, options);
+  }
+
+  let errorMessage = lastResult?.error ? String(lastResult.error.message || lastResult.error) : null;
+  if (!errorMessage && finalStatus === SCRAPE_STATUSES.NETWORK_ERROR && lastResult?.httpStatus) {
+    errorMessage = `HTTP ${lastResult.httpStatus}`;
+  }
+
+  return {
+    html: pageData.html,
+    domListings,
+    snapshot: pageData.snapshot,
+    error: errorMessage,
+    attempts: finishedAttempts,
+    retry_reasons: retryReasons,
+    http_status: pageData.http_status ?? null
+  };
 }
 
-async function readSearchPageSnapshot(page, html, requestedUrl) {
+async function extractDomListings(page, options = {}) {
+  return page.evaluate((anchorLimit) => {
+    const anchors = [...document.querySelectorAll('a[href*="/p/"]')];
+    return anchors.slice(0, anchorLimit).map((anchor) => {
+      let node = anchor;
+      let cardText = anchor.innerText || "";
+      let keepReadingCardText = true;
+      for (let depth = 0; depth < 5 && node?.parentElement; depth += 1) {
+        node = node.parentElement;
+        // Parent innerText contains the child's rendered text, so its
+        // length grows monotonically while climbing. Once a level reaches
+        // the 1200-char cap no ancestor can improve cardText, so skip the
+        // (layout-forcing) innerText reads but keep climbing for the image
+        // root below.
+        if (!keepReadingCardText) continue;
+        const text = node.innerText || "";
+        if (text.length >= 1200) {
+          keepReadingCardText = false;
+          continue;
+        }
+        if (text.length > cardText.length) cardText = text;
+      }
+      const imageUrls = collectDomImageUrls(node || anchor, anchor);
+      return {
+        title: anchor.innerText || cardText,
+        cardText,
+        price: cardText,
+        url: anchor.href,
+        imageUrls
+      };
+    });
+
+    function collectDomImageUrls(...roots) {
+      const urls = [];
+      const add = (value) => {
+        if (!value) return;
+        for (const candidate of String(value).split(",")) {
+          const url = candidate.trim().split(/\s+/)[0].replace(/^["']|["']$/g, "");
+          if (url && !urls.includes(url)) urls.push(url);
+        }
+      };
+      for (const root of roots) {
+        if (!root) continue;
+        root.querySelectorAll?.("img, source").forEach((image) => {
+          add(image.currentSrc);
+          add(image.src);
+          add(image.srcset);
+          add(image.getAttribute("data-src"));
+          add(image.getAttribute("data-original"));
+          add(image.getAttribute("data-lazy-src"));
+        });
+        root.querySelectorAll?.("[style*='background']").forEach((element) => {
+          const match = String(element.getAttribute("style") || "").match(/url\((["']?)(.*?)\1\)/i);
+          add(match?.[2]);
+        });
+      }
+      return urls;
+    }
+  }, resolveAnchorLimit(options)).catch(() => []);
+}
+
+async function readSearchPageSnapshot(page, html, requestedUrl, httpStatus = null) {
   const data = await page.evaluate(() => {
     const anchors = [...document.querySelectorAll('a[href*="/p/"]')];
     return {
@@ -220,10 +355,11 @@ async function readSearchPageSnapshot(page, html, requestedUrl) {
       body_text: document.body?.innerText || "",
       anchors_found: anchors.length,
       next_data_found: Boolean(document.querySelector("script#__NEXT_DATA__")),
-      expected_search_structure: Boolean(document.querySelector('input[type="search"], form[action*="search"], [data-testid*="search"], [class*="search"], [class*="Search"]'))
+      expected_search_structure: Boolean(document.querySelector('input[type="search"], form[action*="search"], [data-testid*="search"], [class*="search"], [class*="Search"]')),
+      challenge_frame: Boolean(document.querySelector('iframe[src*="captcha" i], iframe[title*="captcha" i], iframe[src*="challenge" i], iframe[title*="challenge" i], iframe[src*="turnstile" i], #challenge-form, #px-captcha, [id*="captcha" i]'))
     };
   }).catch(() => ({}));
-  return buildPageSnapshot({ ...data, html, requested_url: requestedUrl });
+  return buildPageSnapshot({ ...data, html, requested_url: requestedUrl, http_status: httpStatus });
 }
 
 export function extractListingsFromHtml(html, query) {
@@ -237,45 +373,60 @@ export function extractListingsFromHtml(html, query) {
 }
 
 function extractNextData(html) {
-  const match = String(html || "").match(/<script[^>]+id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
-  if (!match) return null;
+  const source = String(html || "");
+  const open = NEXT_DATA_OPEN_PATTERN.exec(source);
+  if (!open) return null;
+  const payloadStart = open.index + open[0].length;
+  const close = /<\/script>/ig;
+  close.lastIndex = payloadStart;
+  const closeIndex = close.exec(source)?.index;
+  if (closeIndex === undefined) return null;
   try {
-    return JSON.parse(decodeHtml(match[1]));
+    return JSON.parse(decodeHtml(source.slice(payloadStart, closeIndex)));
   } catch {
     return null;
   }
 }
 
-function collectListingObjects(value, found, query) {
-  if (!value || typeof value !== "object") return;
+function collectListingObjects(root, found, query) {
+  // Reverse the push order to preserve the first position and last value of duplicates.
+  const stack = [root];
+  while (stack.length > 0) {
+    const value = stack.pop();
+    if (!value || typeof value !== "object") continue;
 
-  if (Array.isArray(value)) {
-    for (const item of value) collectListingObjects(item, found, query);
-    return;
+    if (Array.isArray(value)) {
+      for (let index = value.length - 1; index >= 0; index -= 1) stack.push(value[index]);
+      continue;
+    }
+
+    const title = firstNonEmptyString(value.title, value.name, value.heading, value.subject);
+    if (title) {
+      const priceValue = value.price || value.priceAmount || value.price_value || value.value;
+      const url = firstNonEmptyString(value.url, value.webUrl, value.shareUrl, value.canonicalUrl);
+      const id = firstNonEmptyString(value.id, value.listingId, value.productId, value.itemId);
+      if (url && looksLikeListing(value, url, priceValue)) {
+        const normalized = normalizeListing({
+          id,
+          title,
+          description: firstString(value.description, value.body, value.caption) || "",
+          price: parsePrice(priceValue),
+          sellerName: firstString(value.sellerName, value.seller_name, value.username, value.ownerName),
+          sellerId: firstString(value.sellerId, value.seller_id, value.ownerId, value.userId),
+          location: extractStructuredLocation(value),
+          url,
+          query,
+          imageUrls: collectImageUrls(value)
+        });
+        if (normalized) found.set(normalized.carousell_id, normalized);
+      }
+    }
+
+    const children = Object.values(value);
+    for (let index = children.length - 1; index >= 0; index -= 1) {
+      if (typeof children[index] === "object" && children[index]) stack.push(children[index]);
+    }
   }
-
-  const title = firstString(value.title, value.name, value.heading, value.subject);
-  const priceValue = value.price || value.priceAmount || value.price_value || value.value;
-  const url = firstString(value.url, value.webUrl, value.shareUrl, value.canonicalUrl);
-  const id = firstString(value.id, value.listingId, value.productId, value.itemId);
-
-  if (title && looksLikeListing(value, url, priceValue)) {
-    const normalized = normalizeListing({
-      id,
-      title,
-      description: firstString(value.description, value.body, value.caption) || "",
-      price: parsePrice(priceValue),
-      sellerName: firstString(value.sellerName, value.seller_name, value.username, value.ownerName),
-      sellerId: firstString(value.sellerId, value.seller_id, value.ownerId, value.userId),
-      location: extractStructuredLocation(value),
-      url,
-      query,
-      imageUrls: collectImageUrls(value)
-    });
-    if (normalized) found.set(normalized.carousell_id, normalized);
-  }
-
-  for (const child of Object.values(value)) collectListingObjects(child, found, query);
 }
 
 function collectListingsFromAnchors(html, found, query) {
@@ -293,7 +444,7 @@ function collectListingsFromAnchors(html, found, query) {
 
 function normalizeListing(input) {
   const cardText = String(input.cardText || "");
-  const parsedCard = parseCardText(cardText);
+  const parsedCard = cardText ? parseCardText(cardText) : {};
   const title = cleanTitle(String(parsedCard.title || input.title || cardText).trim(), cardText);
   const url = normalizeUrl(input.url);
   if (!title || title.length < 3 || !url) return null;
@@ -328,16 +479,16 @@ function normalizeListing(input) {
   };
 }
 
-async function enrichListingDetails(browser, listings, limit, options = {}) {
+async function enrichListingDetails(listings, limit, options = {}) {
   const seen = new Set();
   const candidates = listings.slice(0, limit).filter((listing) => {
     if (!listing.url || seen.has(listing.url)) return false;
     seen.add(listing.url);
     return true;
   });
-  const concurrency = Math.max(1, Math.min(3, Number(options.detailConcurrency || 2)));
+  const concurrency = Math.max(1, Math.min(4, Number(options.detailConcurrency || 3)));
   const jitterMs = Math.max(0, Number(options.detailJitterMs || 0));
-  const enriched = new Array(candidates.length);
+  const enriched = Array.from({ length: candidates.length });
   let cursor = 0;
 
   async function worker() {
@@ -345,7 +496,7 @@ async function enrichListingDetails(browser, listings, limit, options = {}) {
       const index = cursor;
       cursor += 1;
       if (jitterMs) await delay(Math.round(Math.random() * jitterMs));
-      enriched[index] = await hydrateListingDetail(browser, candidates[index]);
+      enriched[index] = await hydrateListingDetail(candidates[index], options);
     }
   }
 
@@ -353,14 +504,11 @@ async function enrichListingDetails(browser, listings, limit, options = {}) {
   return enriched.filter(Boolean);
 }
 
-async function hydrateListingDetail(browser, listing) {
+async function hydrateListingDetail(listing, options = {}) {
   const parsed = parseCardText(listing.cardText || "");
-  let page;
-  try {
-    page = await browser.newPage({ locale: "en-SG", timezoneId: "Asia/Singapore", userAgent: USER_AGENT });
-    await page.goto(listing.url, { waitUntil: "domcontentloaded", timeout: 18000 });
-    await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
-    await expandDetailSections(page);
+  const url = normalizeUrl(listing.url);
+  if (!url) return { ...listing, ...parsed };
+  const result = await withDetailPageAttempts(url, options, async (page) => {
     const details = await readDetailPage(page);
     const seller = extractSellerFromDetails(details, parsed.sellerName);
     const description = extractDescription(details.bodyText, details.metaDescription, parsed.title);
@@ -375,20 +523,14 @@ async function hydrateListingDetail(browser, listing) {
       imageUrls: mergeImageUrls(details.imageUrls, listing.imageUrls),
       price: listing.price
     };
-  } catch {
-    return { ...listing, ...parsed };
-  } finally {
-    await page?.close().catch(() => {});
-  }
+  });
+  return result.ok ? result.value : { ...listing, ...parsed };
 }
 
-async function hydrateStoredListingDetail(browser, listing) {
-  let page;
-  try {
-    page = await browser.newPage({ locale: "en-SG", timezoneId: "Asia/Singapore", userAgent: USER_AGENT });
-    await page.goto(normalizeUrl(listing.carousell_url || listing.url), { waitUntil: "domcontentloaded", timeout: 18000 });
-    await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => {});
-    await expandDetailSections(page);
+async function hydrateStoredListingDetail(listing, options = {}) {
+  const url = normalizeUrl(listing.carousell_url || listing.url);
+  if (!url) return { ...listing, hydration_error_at: new Date().toISOString() };
+  const result = await withDetailPageAttempts(url, options, async (page) => {
     const details = await readDetailPage(page);
     const seller = extractSellerFromDetails(details, listing.seller_name);
     const description = extractDescription(details.bodyText, details.metaDescription, listing.title);
@@ -405,11 +547,8 @@ async function hydrateStoredListingDetail(browser, listing) {
       details_scraped_at: new Date().toISOString(),
       scraped_at: new Date().toISOString()
     };
-  } catch {
-    return { ...listing, hydration_error_at: new Date().toISOString() };
-  } finally {
-    await page?.close().catch(() => {});
-  }
+  });
+  return result.ok ? result.value : { ...listing, hydration_error_at: new Date().toISOString() };
 }
 
 function resolveAnchorLimit(options = {}) {
@@ -569,9 +708,9 @@ function extractLocationFromJson(jsonText = "") {
 function extractLocationFromFreeText(value = "") {
   const source = String(value || "");
   const patterns = [
-    /\b(?:self collect|collection|pickup|pick up)\s*(?:at|near|around|from|in)?\s*([^\.\n;]{3,90})/i,
-    /\b(?:meetup|meet-up|meet up)\s+(?:at|near|around|from|in)?\s*([^\.\n;]{3,90})/i,
-    /\b(?:deal|dealing)\s+(?:at|near|around|from|in)\s+([^\.\n;]{3,90})/i
+    /\b(?:self collect|collection|pickup|pick up)\s*(?:at|near|around|from|in)?\s*([^.\n;]{3,90})/i,
+    /\b(?:meetup|meet-up|meet up)\s+(?:at|near|around|from|in)?\s*([^.\n;]{3,90})/i,
+    /\b(?:deal|dealing)\s+(?:at|near|around|from|in)\s+([^.\n;]{3,90})/i
   ];
   for (const pattern of patterns) {
     const match = source.match(pattern);
@@ -616,33 +755,6 @@ async function readDetailPage(page) {
       return urls;
     }
   });
-}
-
-async function expandDetailSections(page) {
-  const readMore = page.getByText(/^Read more$/i);
-  const count = await readMore.count().catch(() => 0);
-  for (let index = 0; index < Math.min(count, 6); index += 1) {
-    const target = readMore.nth(index);
-    if (!(await target.isVisible().catch(() => false))) continue;
-    await target.click({ timeout: 1500 }).catch(() => {});
-    await page.waitForTimeout(250);
-  }
-}
-
-async function newBrowserPage() {
-  let chromium;
-  try {
-    ({ chromium } = await import("playwright"));
-  } catch {
-    throw new Error("playwright is not installed. Run npm install.");
-  }
-
-  const browser = await chromium.launch({
-    headless: true,
-    args: ["--disable-blink-features=AutomationControlled", "--no-sandbox"]
-  });
-  const page = await browser.newPage({ locale: "en-SG", timezoneId: "Asia/Singapore", userAgent: USER_AGENT });
-  return { browser, page };
 }
 
 function extractImageUrlsFromHtml(html) {
@@ -787,6 +899,15 @@ function firstString(...values) {
   return values.find((value) => typeof value === "string" && value.trim())?.trim();
 }
 
+// Avoid a rest array and callback for each object in the page.
+function firstNonEmptyString(a, b, c, d) {
+  if (typeof a === "string" && a.trim()) return a.trim();
+  if (typeof b === "string" && b.trim()) return b.trim();
+  if (typeof c === "string" && c.trim()) return c.trim();
+  if (typeof d === "string" && d.trim()) return d.trim();
+  return "";
+}
+
 function stableId(value) {
   let hash = 0;
   for (const char of String(value || "")) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
@@ -806,11 +927,10 @@ function stripTags(value) {
 }
 
 function decodeHtml(value) {
-  return String(value)
-    .replaceAll("&quot;", '"')
-    .replaceAll("&amp;", "&")
-    .replaceAll("&#x2F;", "/")
-    .replaceAll("&#39;", "'")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">");
+  const text = String(value);
+  if (!text.includes("&")) return text;
+  // Keep the existing order for nested entities.
+  const decoded = text.replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+  if (!/&(#x2F|#39|lt|gt);/.test(decoded)) return decoded;
+  return decoded.replaceAll("&#x2F;", "/").replaceAll("&#39;", "'").replaceAll("&lt;", "<").replaceAll("&gt;", ">");
 }

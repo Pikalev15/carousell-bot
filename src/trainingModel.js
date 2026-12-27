@@ -186,43 +186,58 @@ export function predictPreference(listing, model) {
     };
   }
 
-  let score = 50;
   const reasons = [];
   const seen = tokenizeListing(listing);
-
+  const tokenMatches = [];
   for (const token of seen) {
     const weight = model.token_weights?.[token];
-    if (!weight) continue;
-    score += weight;
-    if (Math.abs(weight) >= 8) reasons.push(`${token} ${weight > 0 ? "+" : ""}${Math.round(weight)}`);
+    if (weight) tokenMatches.push({ token, weight });
   }
+  tokenMatches.sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight));
+  const topTokens = tokenMatches.slice(0, 10);
+  const tokenSum = topTokens.reduce((sum, item) => sum + item.weight, 0);
+  const tokenContribution = boundedContribution(tokenSum / Math.sqrt(Math.max(1, Math.min(topTokens.length, 8))), 16);
+  for (const item of topTokens.slice(0, 3)) {
+    if (Math.abs(item.weight) >= 6) reasons.push(`${item.token} ${item.weight > 0 ? "+" : ""}${Math.round(item.weight)}`);
+  }
+
+  let learned = tokenContribution;
 
   const categoryWeight = model.category_weights?.[listing.category];
   if (categoryWeight) {
-    score += categoryWeight * 0.7;
+    learned += boundedContribution(categoryWeight * 0.8, 8);
     reasons.push(`category ${categoryWeight > 0 ? "+" : ""}${Math.round(categoryWeight)}`);
   }
 
+  let familySum = 0;
   for (const family of extractModelFamilies(listing)) {
     const weight = model.model_weights?.[family];
     if (!weight) continue;
-    score += weight * 1.1;
+    familySum += weight * 1.1;
     reasons.push(`model ${family} ${weight > 0 ? "+" : ""}${Math.round(weight)}`);
   }
+  if (familySum) learned += boundedContribution(familySum, 14);
 
   const relevanceFlags = listing.relevance_flags || listing.relevance_analysis?.flags || listing.quality_flags || [];
+  let issueSum = 0;
   for (const flag of relevanceFlags) {
     const weight = model.issue_weights?.[flag];
     if (!weight) continue;
-    score += weight * 0.8;
-    if (Math.abs(weight) >= 6) reasons.push(`${flag} ${weight > 0 ? "+" : ""}${Math.round(weight)}`);
+    issueSum += weight * 1.2;
+    if (Math.abs(weight) >= 5) reasons.push(`${flag} ${weight > 0 ? "+" : ""}${Math.round(weight)}`);
   }
+  if (issueSum) learned += boundedContribution(issueSum, 16);
 
   const sellerWeight = model.seller_weights?.[listing.seller_id];
   if (sellerWeight) {
-    score += sellerWeight;
+    learned += boundedContribution(sellerWeight, 8);
     reasons.push(`seller ${sellerWeight > 0 ? "+" : ""}${Math.round(sellerWeight)}`);
   }
+
+  // Shrink learned signals toward neutral while the model has little evidence,
+  // rather than letting a handful of labels swing every listing to an extreme.
+  const reliability = 0.55 + 0.45 * Math.min(1, Number(model.example_count || 0) / 20);
+  let score = 50 + learned * reliability;
 
   const relevanceScore = Number(listing.relevance_score ?? listing.relevance_analysis?.score ?? 70);
   if (relevanceScore < 45) {
@@ -235,8 +250,15 @@ export function predictPreference(listing, model) {
   return {
     preference_score: Math.max(0, Math.min(100, Math.round(score))),
     confidence: Math.min(1, model.example_count / 30),
+    reliability: Number(reliability.toFixed(3)),
     reasons: reasons.slice(0, 7)
   };
+}
+
+function boundedContribution(value, cap) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number === 0) return 0;
+  return cap * Math.tanh(number / cap);
 }
 
 function buildAlertFeedback(accepted, dismissed) {
@@ -288,13 +310,16 @@ function tokenizeListing(listing) {
   return [...new Set(tokens.filter((token) => !STOP_WORDS.has(token)).slice(0, 120))];
 }
 
-function calculateTokenWeights(stats) {
+function calculateTokenWeights(stats, { priorCount = 3, scale = 36, minAbs = 3 } = {}) {
   const weights = {};
   for (const [token, counts] of Object.entries(stats)) {
     const total = counts.good + counts.bad;
     if (total < 0.5) continue;
-    const weight = ((counts.good + 0.5) / (total + 1) - 0.5) * 36;
-    if (Math.abs(weight) >= 4) weights[token] = Math.round(weight);
+    // Beta-style smoothing toward a neutral 50% prior keeps one or two labels
+    // from producing extreme token weights while still preserving their sign.
+    const posterior = (counts.good + priorCount * 0.5) / (total + priorCount);
+    const weight = (posterior - 0.5) * scale;
+    if (Math.abs(weight) >= minAbs) weights[token] = Math.round(weight);
   }
   return weights;
 }
@@ -304,7 +329,8 @@ function calculateSellerWeights(stats) {
   for (const [sellerId, counts] of Object.entries(stats)) {
     const total = counts.good + counts.bad;
     if (total < 0.5) continue;
-    weights[sellerId] = Math.round(((counts.good + 0.5) / (total + 1) - 0.5) * 26);
+    const posterior = (counts.good + 1) / (total + 2);
+    weights[sellerId] = Math.round((posterior - 0.5) * 26);
   }
   return weights;
 }

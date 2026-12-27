@@ -1,22 +1,15 @@
 const CAROUSELL_BASE_URL = "https://www.carousell.sg";
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36";
 const EXCLUDED_IMAGE_PATTERN = /(avatar|profile[-_]?(pic|photo|image)|user[-_]?icon|placeholder|sprite|favicon|\blogo\b|blank\.gif|1x1|loading[-_]?spinner|badge|star-rating|verified-icon)/i;
-import { withBrowserSlot } from "./browserLimiter.js";
-
-let sharedBrowser = null;
-let sharedBrowserPromise = null;
-let cleanupHooksInstalled = false;
+import { withDetailPageAttempts } from "./browserSession.js";
 
 export async function hydrateCarousellListings(listings, options = {}) {
-  const candidates = Array.isArray(listings) ? listings.filter((listing) => normalizeUrl(listing.carousell_url || listing.url)) : [];
+  const candidates = Array.isArray(listings) ? listings.filter((listing) => listing && normalizeUrl(listing.carousell_url || listing.url)) : [];
   if (!candidates.length) return [];
 
-  const browser = await getSharedBrowser();
-  const concurrency = Math.max(1, Math.min(4, Number(options.concurrency || 2)));
+  const concurrency = Math.max(1, Math.min(4, Number(options.concurrency || 3)));
   const jitterMs = Math.max(0, Number(options.jitterMs || 0));
-  const maxAttempts = Math.max(1, Math.min(3, Number(options.maxAttempts || 1)));
-  const hydrated = new Array(candidates.length);
+  const maxAttempts = Math.max(1, Math.min(3, Number(options.maxAttempts || 2)));
+  const hydrated = Array.from({ length: candidates.length });
   let cursor = 0;
 
   async function worker() {
@@ -24,13 +17,7 @@ export async function hydrateCarousellListings(listings, options = {}) {
       const index = cursor;
       cursor += 1;
       if (jitterMs) await delay(Math.round(Math.random() * jitterMs));
-      let result;
-      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        result = await withBrowserSlot(() => hydrateOne(browser, candidates[index]));
-        if (!result?.hydration_error_at || attempt === maxAttempts) break;
-        await delay(250 * attempt);
-      }
-      hydrated[index] = result;
+      hydrated[index] = await hydrateOne(candidates[index], { ...options, maxAttempts });
     }
   }
 
@@ -38,70 +25,9 @@ export async function hydrateCarousellListings(listings, options = {}) {
   return hydrated.filter(Boolean);
 }
 
-async function getSharedBrowser() {
-  if (sharedBrowser?.isConnected?.()) return sharedBrowser;
-  if (sharedBrowserPromise) return sharedBrowserPromise;
-
-  sharedBrowserPromise = launchSharedBrowser();
-  return sharedBrowserPromise;
-}
-
-async function launchSharedBrowser() {
-  try {
-    const { chromium } = await importPlaywright();
-    const browser = await chromium.launch({
-      headless: true,
-      args: ["--disable-blink-features=AutomationControlled", "--no-sandbox"]
-    });
-    sharedBrowser = browser;
-    installCleanupHooks();
-    browser.on?.("disconnected", () => {
-      if (sharedBrowser === browser) sharedBrowser = null;
-      if (sharedBrowserPromise) sharedBrowserPromise = null;
-    });
-    return browser;
-  } catch (error) {
-    sharedBrowser = null;
-    sharedBrowserPromise = null;
-    throw error;
-  }
-}
-
-async function closeSharedBrowser() {
-  const browserPromise = sharedBrowserPromise;
-  const browser = sharedBrowser || await browserPromise?.catch(() => null);
-  sharedBrowser = null;
-  sharedBrowserPromise = null;
-  if (browser?.isConnected?.()) await browser.close().catch(() => {});
-}
-
-function installCleanupHooks() {
-  if (cleanupHooksInstalled) return;
-  cleanupHooksInstalled = true;
-  process.once("beforeExit", () => {
-    closeSharedBrowser().catch(() => {});
-  });
-  process.once("SIGINT", () => {
-    closeSharedBrowser().finally(() => process.exit(130));
-  });
-  process.once("SIGTERM", () => {
-    closeSharedBrowser().finally(() => process.exit(143));
-  });
-}
-
-async function hydrateOne(browser, listing) {
-  let page;
-  try {
-    page = await browser.newPage({ locale: "en-SG", timezoneId: "Asia/Singapore", userAgent: USER_AGENT });
-    await page.route("**/*", (route) => {
-      const type = route.request().resourceType();
-      if (type === "image" || type === "media" || type === "font") return route.abort();
-      return route.continue();
-    });
-    await page.goto(normalizeUrl(listing.carousell_url || listing.url), { waitUntil: "domcontentloaded", timeout: 18000 });
-    await page.waitForFunction(() => (document.body?.innerText || "").length > 400, { timeout: 3500 }).catch(() => {});
-    await page.waitForTimeout(250);
-    await expandDetailSections(page);
+async function hydrateOne(listing, options = {}) {
+  const url = normalizeUrl(listing.carousell_url || listing.url);
+  const result = await withDetailPageAttempts(url, options, async (page) => {
     const details = await readDetailPage(page);
     const seller = extractSellerFromDetails(details, listing.seller_name);
     const description = extractDescription(details.bodyText, details.metaDescription, listing.title);
@@ -123,15 +49,13 @@ async function hydrateOne(browser, listing) {
       details_scraped_at: new Date().toISOString(),
       scraped_at: new Date().toISOString()
     };
-  } catch (error) {
-    return {
-      ...listing,
-      hydration_error_at: new Date().toISOString(),
-      hydration_error: String(error?.message || "Listing detail hydration failed").slice(0, 240)
-    };
-  } finally {
-    await page?.close().catch(() => {});
-  }
+  });
+  if (result.ok) return result.value;
+  return {
+    ...listing,
+    hydration_error_at: new Date().toISOString(),
+    hydration_error: String(result.error?.message || "Listing detail hydration failed").slice(0, 240)
+  };
 }
 
 async function readDetailPage(page) {
@@ -222,17 +146,6 @@ function parseCompactCount(value) {
   if (!Number.isFinite(number)) return 0;
   const multiplier = match[2] === "m" ? 1_000_000 : match[2] === "k" ? 1_000 : 1;
   return Math.round(number * multiplier);
-}
-
-async function expandDetailSections(page) {
-  const readMore = page.getByText(/^Read more$/i);
-  const count = await readMore.count().catch(() => 0);
-  for (let index = 0; index < Math.min(count, 6); index += 1) {
-    const target = readMore.nth(index);
-    if (!(await target.isVisible().catch(() => false))) continue;
-    await target.click({ timeout: 1500 }).catch(() => {});
-    await page.waitForTimeout(250);
-  }
 }
 
 function extractSellerFromDetails(details, fallbackName = "") {
@@ -401,14 +314,6 @@ function cleanLocation(value) {
   if (/^(singapore|carousell sg|meet-up|delivery|payment|read more)$/i.test(text)) return "";
   if (/^(my place|my convenience|my preferred station)$/i.test(text)) return "";
   return text;
-}
-
-async function importPlaywright() {
-  try {
-    return await import("playwright");
-  } catch {
-    throw new Error("playwright is not installed. Run npm install.");
-  }
 }
 
 function stableId(value) {
